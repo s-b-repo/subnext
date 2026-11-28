@@ -34,6 +34,10 @@
 //! | [`context_store`] | the `.context` container: objects, checkpoints, chain |
 //! | [`scrub`] | bit-rot detection and repair from verified replicas |
 //! | [`baselines`] | RAG / summarise-all / recursive context assemblies |
+//! | [`paired`] | paired uncertainty for per-case outcomes |
+//! | [`grounding`] | graded evidence outcomes under a dev-tuned, frozen floor |
+//! | [`privacy`] | PII and secret detection, redaction, coverage audit |
+//! | [`ledger`] | per-source retention ledger and verified removal |
 //! | [`runtime`] | the facade tying it together |
 
 pub mod ark;
@@ -51,6 +55,7 @@ pub mod eviction;
 pub mod execute;
 pub mod fit;
 pub mod graph;
+pub mod grounding;
 pub mod hash;
 pub mod identity;
 pub mod ids;
@@ -59,14 +64,18 @@ pub mod index;
 pub mod indexer;
 pub mod json;
 pub mod ladder;
+pub mod ledger;
 pub mod llm;
 pub mod merkle;
 pub mod nodes;
+pub mod paired;
 pub mod planner;
 pub mod policy;
+pub mod privacy;
 pub mod runtime;
 pub mod scrub;
 pub mod scheduler;
+pub mod semantic;
 pub mod sessions;
 pub mod skills;
 pub mod spans;
@@ -79,7 +88,7 @@ pub mod trust;
 
 pub use authorization::{
     AuditLog, AuthorizationAuditLog, ContextAwareAuthorization, FailClosedAuthorizer,
-    FullAuditLog, MacaroonToken, Pep, PolicyDecisionPoint, PolicyEnforcementPoint, ScopedAuthToken,
+    FullAuditLog, Pep, PolicyDecisionPoint, PolicyEnforcementPoint, ScopedAuthToken, SessionPolicy,
 };
 pub use context_assembly::{EscalationAsAppend, StaticHeaderDynamicTrailer, stable_content_ordering};
 pub use durability::{
