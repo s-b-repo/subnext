@@ -90,11 +90,17 @@ complete question. Nina keeps its internal latent refinement and learned
 metric. Subnext owns the evidence and provenance used as inputs.
 [Two-system split](docs/architecture/two-system-split.md)
 
+Training the codec and generator uses Unifur's accelerator and checkpoint
+budget. Size the Subnext store and optional semantic index for the evidence
+corpus and use the model's prompt width to set the per-request packing limit.
+[Nina training resources](https://github.com/s-b-repo/unifur/blob/main/docs/Training-Guide.md#training-resources)
+
 #### Learned retrieval for compact evidence
 
 `context-read` automatically uses a store's companion semantic index when one
-exists. The shortlist combines vector matches and lexical matches. For factual
-questions, an extractive reader looks for an answer in each passage, and a
+exists. The shortlist combines vector matches and lexical matches. Identical
+passages occupy one slot before reranking. For factual questions, an
+extractive reader looks for an answer in each passage, and a
 second model evaluates weak matches. The index contains derived vectors and
 source coordinates. Subnext resolves every returned passage and answer range
 against the store. Long sentences are indexed in overlapping passages. A
@@ -144,13 +150,15 @@ python3 scripts/bench-semantic.py --dcr target/release/dcr --model "$model_dir"
 
 ### Opt-in: grounding evaluation and stored-memory protection
 
-None of these change default output; `dcr help-extended` lists them.
+None of these change default output. The default `dcr help` text is unchanged;
+`dcr help-extended` lists them.
 
 ```bash
 dcr bench --grounding --threshold-file tau.json --cases-out cases.jsonl
 dcr bench --baselines --paired          # per-case outcomes, McNemar, paired bootstrap
 dcr privacy-audit --store mem.json      # detector coverage, then findings in the store
 dcr ingest --redact --allowed-use context-read --retention-days 30 --store mem.json notes/
+dcr ledger --store mem.json             # records, unrecorded sources, past retention
 dcr forget --source notes/a.md --store mem.json    # or --session ID, --expired
 ```
 
@@ -165,18 +173,32 @@ literal answer phrase and with low question overlap. It shows distractor
 rejection and source integrity separately and reports results per domain
 beside the lexical fallback. Three controls must fire: an answer-string
 retriever fails every non-literal case, an evidence-blind reader gets no
-counterfactual pair, and forged evidence fails integrity. `src/grounding.rs`
-documents what this does not measure.
+counterfactual pair, and forged evidence fails integrity. The cohort is
+synthetic and small, and it does not exercise the learned semantic route or a
+real model. [Grounding evaluation](docs/grounding-evaluation.md)
 
-`--redact` removes emails, phone numbers, card numbers, keys, tokens,
-private-key blocks, URL and assignment credentials before storage. It also
-removes base64, hex, percent-encoded and split variants. `<store>.ledger.json`
-records each source's origin, allowed use, retention, approver, redaction
-and stored digest. `forget` rebuilds every derived state from the remaining
-sources and deletes the semantic sidecar. It then reloads the store and checks
-the ids, provenance, indexes and persisted bytes. A `.context` container is
-append-only, so `forget --out NEW` writes the remaining sources to a new
-container.
+`--redact` removes emails, phone numbers, card numbers, US social security
+numbers, keys, tokens, JWTs, private-key blocks, URL and assignment
+credentials before storage. It also removes base64, hex, percent-encoded and
+split variants. It does not detect names or postal addresses.
+`<store>.ledger.json` records each source's origin, allowed use, retention,
+approver, redaction and stored digest. `privacy-audit --strict` exits non-zero
+on any finding, unrecorded source or expired record. `forget` rebuilds every
+derived state from the remaining sources and deletes the semantic sidecar. It
+then reloads the store and checks the ids, provenance, indexes and persisted
+bytes. `--session` and `--expired` select through the ledger. A `.context`
+container is append-only, so `forget --out NEW` writes the remaining sources to
+a new container. [Data protection](docs/architecture/data-protection.md)
+
+### Serving sessions
+
+`dcr serve` needs `--session-policy PATH`: a private (`0600`) operator file
+with one row per credential, `subject workspace read|write expires_unix
+sha256`, holding only the SHA-256 digest of each 64-character hex credential.
+Clients authenticate with `AUTH <credential>` and address sessions as
+`<workspace>/<session>`. The service binds to loopback only, re-reads the
+policy at every authentication, and stops while the stop file exists.
+[Session access](docs/architecture/data-protection.md#session-access-for-dcr-serve)
 
 ## Also
 
@@ -218,7 +240,7 @@ The runtime now includes modules implementing research-backed improvements:
 - `eviction` — reactivation-aware eviction, partial-session eviction, near-LRU baseline.
 - `scheduler` — combined residency scheduler, cancellable speculative reads, learned tiered placement.
 - `durability` — rollback consistency guard, recoverable session contract, resident KV claims.
-- `authorization` — external PDP/PEP split, scoped tokens, fail-closed default-deny, audit logging.
+- `authorization` — operator session policy, workspace-scoped credentials, PDP/PEP split, default-deny; gates `dcr serve`.
 - `context_assembly` — static header/dynamic trailer, stable ordering, escalation-as-append.
 
 See [`docs/research-improvements.md`](docs/research-improvements.md) for details.
