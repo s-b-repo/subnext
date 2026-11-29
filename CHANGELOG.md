@@ -12,6 +12,8 @@ yet; everything below is at crate version `0.1.0`.
 
 ## [Unreleased]
 
+## [0.2.0-alpha.1] — 2026-11-29
+
 ### 2026-11-28 — Added: opt-in grounding evaluation and stored-memory protection
 
 All of this is opt-in. The default `dcr help` text and default `ingest` are
