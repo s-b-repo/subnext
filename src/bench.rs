@@ -1369,7 +1369,123 @@ pub fn run_baselines(turns: usize, budget: usize) -> Result<(), DcrError> {
     Ok(())
 }
 
-fn baseline_table(corpus: &Corpus, turns: usize, budget: usize) -> Result<(), DcrError> {
+/// `bench --baselines --paired`: the same comparison as [`run_baselines`],
+/// reported per case with paired uncertainty for DCR against each baseline.
+///
+/// Seven and five probes are tiny samples. A 7/7 against 5/7 is two discordant
+/// cases, and the exact McNemar p-value and the paired bootstrap interval say
+/// how little that settles. Per-case records go to `cases_out` as JSON lines.
+pub fn run_baselines_paired(
+    turns: usize,
+    budget: usize,
+    cases_out: Option<&std::path::Path>,
+) -> Result<(), DcrError> {
+    use crate::json::Json;
+    use crate::paired;
+
+    let corpora = [
+        ("standard", build_corpus(turns)),
+        ("discriminating", build_adversarial_corpus(turns)),
+    ];
+    let mut per_corpus: Vec<(&str, Vec<BaselineCase>)> = Vec::new();
+    for (name, corpus) in &corpora {
+        per_corpus.push((name, baseline_outcomes(corpus, budget)?));
+    }
+
+    println!("BASELINES — per-case outcomes and paired uncertainty ({turns} turns, B_attention = {budget})");
+    let line = "-".repeat(100);
+    let mut records = String::new();
+    for (name, cases) in &per_corpus {
+        println!("{line}");
+        print!("{:<16}{:<32}", "corpus", "probe");
+        for system in BASELINE_SHORT {
+            print!("{:>10}", system);
+        }
+        println!("{:>12}", "DCR tokens");
+        for case in cases {
+            print!("{:<16}{:<32}", name, case.label);
+            for (ok, _) in &case.outcomes {
+                print!("{:>10}", if *ok { "ok" } else { "MISS" });
+            }
+            println!("{:>12}", case.outcomes[4].1);
+            for (system, (ok, tokens)) in BASELINE_SYSTEMS.iter().zip(&case.outcomes) {
+                records.push_str(
+                    &Json::obj(vec![
+                        ("corpus", Json::str(*name)),
+                        ("probe", Json::str(case.label)),
+                        ("query", Json::str(case.query)),
+                        ("system", Json::str(*system)),
+                        ("correct", Json::Bool(*ok)),
+                        ("tokens", Json::num(*tokens as f64)),
+                    ])
+                    .to_json_string(),
+                );
+                records.push('\n');
+            }
+        }
+    }
+    println!("{line}");
+    println!(
+        "PAIRED — DCR minus baseline, per case; exact McNemar on discordant cases, \
+         {} paired bootstrap resamples (seed {:#x})",
+        paired::RESAMPLES,
+        paired::SEED
+    );
+    let pooled: Vec<&BaselineCase> = per_corpus.iter().flat_map(|(_, c)| c.iter()).collect();
+    for (b, system) in BASELINE_SYSTEMS.iter().enumerate().take(4) {
+        let mut groups: Vec<(&str, Vec<&BaselineCase>)> = per_corpus
+            .iter()
+            .map(|(name, cases)| (*name, cases.iter().collect()))
+            .collect();
+        groups.push(("pooled", pooled.clone()));
+        for (group, cases) in groups {
+            let dcr: Vec<bool> = cases.iter().map(|c| c.outcomes[4].0).collect();
+            let other: Vec<bool> = cases.iter().map(|c| c.outcomes[b].0).collect();
+            let cmp = paired::compare(&dcr, &other, paired::RESAMPLES, paired::SEED);
+            println!(
+                "  DCR vs {:<14} {:<15} n={:>2}  DCR-only {:>2}  {:>9}-only {:>2}  diff {:+.2}  95% CI [{:+.2}, {:+.2}]  p={:.3}",
+                system,
+                group,
+                cmp.n,
+                cmp.only_a,
+                BASELINE_SHORT[b],
+                cmp.only_b,
+                cmp.diff,
+                cmp.ci_low,
+                cmp.ci_high,
+                cmp.p_value
+            );
+        }
+    }
+    println!(
+        "  A difference whose interval spans zero is not established at this sample size,\n  \
+         whatever the headline counts say."
+    );
+    if let Some(path) = cases_out {
+        std::fs::write(path, records).map_err(|e| DcrError::Io(e.to_string()))?;
+        println!("per-case records: {}", path.display());
+    }
+    Ok(())
+}
+
+/// The assemblies `bench --baselines` compares, in column order.
+pub const BASELINE_SYSTEMS: [&str; 5] =
+    ["full context", "RAG (top-k)", "summarize-all", "recursive", "DCR"];
+
+/// Column names for [`BASELINE_SYSTEMS`], as the default table prints them.
+pub const BASELINE_SHORT: [&str; 5] = ["full", "RAG", "summarize", "recurse", "DCR"];
+
+/// One probe's outcome under every assembly in [`BASELINE_SYSTEMS`].
+#[derive(Debug, Clone)]
+pub struct BaselineCase {
+    pub label: &'static str,
+    pub query: &'static str,
+    /// `(correct, tokens)` per system, in [`BASELINE_SYSTEMS`] order.
+    pub outcomes: [(bool, usize); 5],
+}
+
+/// Score every probe of `corpus` under every assembly, case by case.
+pub fn baseline_outcomes(corpus: &Corpus, budget: usize) -> Result<Vec<BaselineCase>, DcrError> {
     let full_text = corpus.text();
 
     let mut runtime = Dcr::new(budget);
@@ -1384,23 +1500,7 @@ fn baseline_table(corpus: &Corpus, turns: usize, budget: usize) -> Result<(), Dc
     let mut baseline = BaselineReasoner;
     let mut reasoner = LocalReasoner::new();
 
-    struct Score {
-        correct: usize,
-        tokens: usize,
-    }
-    let mut scores: Vec<(&str, Score)> = ["full context", "RAG (top-k)", "summarize-all", "recursive", "DCR"]
-        .into_iter()
-        .map(|name| (name, Score { correct: 0, tokens: 0 }))
-        .collect();
-
-    let line = "-".repeat(88);
-    println!("{line}");
-    println!(
-        "{:<32}{:>10}{:>10}{:>14}{:>10}{:>10}",
-        "probe", "full", "RAG", "summarize", "recurse", "DCR"
-    );
-    println!("{line}");
-
+    let mut cases = Vec::with_capacity(corpus.probes.len());
     for probe in &corpus.probes {
         let full = baseline.complete(&format!("{full_text}\n\nQUESTION: {}", probe.query), "");
         let (rag_ctx, rag_tokens) = rag.assemble(probe.query);
@@ -1431,6 +1531,38 @@ fn baseline_table(corpus: &Corpus, turns: usize, budget: usize) -> Result<(), Dc
             (judged(&rec_answer, &full_text), rec_tokens),
             (judged(&dcr.text, &dcr_context), dcr.tokens),
         ];
+        cases.push(BaselineCase {
+            label: probe.label,
+            query: probe.query,
+            outcomes,
+        });
+    }
+    Ok(cases)
+}
+
+fn baseline_table(corpus: &Corpus, turns: usize, budget: usize) -> Result<(), DcrError> {
+    let full_text = corpus.text();
+    let cases = baseline_outcomes(corpus, budget)?;
+
+    struct Score {
+        correct: usize,
+        tokens: usize,
+    }
+    let mut scores: Vec<(&str, Score)> = BASELINE_SYSTEMS
+        .into_iter()
+        .map(|name| (name, Score { correct: 0, tokens: 0 }))
+        .collect();
+
+    let line = "-".repeat(88);
+    println!("{line}");
+    println!(
+        "{:<32}{:>10}{:>10}{:>14}{:>10}{:>10}",
+        "probe", "full", "RAG", "summarize", "recurse", "DCR"
+    );
+    println!("{line}");
+
+    for case in &cases {
+        let outcomes = &case.outcomes;
         for ((_, score), (correct, tokens)) in scores.iter_mut().zip(outcomes.iter()) {
             score.correct += usize::from(*correct);
             score.tokens += tokens;
@@ -1438,7 +1570,7 @@ fn baseline_table(corpus: &Corpus, turns: usize, budget: usize) -> Result<(), Dc
         let mark = |ok: bool| if ok { "ok" } else { "MISS" };
         println!(
             "{:<32}{:>10}{:>10}{:>14}{:>10}{:>10}",
-            probe.label,
+            case.label,
             mark(outcomes[0].0),
             mark(outcomes[1].0),
             mark(outcomes[2].0),

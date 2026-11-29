@@ -5,12 +5,117 @@ All notable changes to this project.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Dates are the date of the change, not of a release. Nothing has been released
-yet; everything below is on `main` at `0.1.0`.
+Dates are the date of the change, not of a release. There is no stable release
+yet; everything below is at crate version `0.1.0`.
 
 ---
 
 ## [Unreleased]
+
+## [0.2.0-alpha.1] — 2026-11-29
+
+### 2026-11-28 — Added: opt-in grounding evaluation and stored-memory protection
+
+All of this is opt-in. The default `dcr help` text and default `ingest` are
+unchanged; `dcr help-extended` lists the new commands.
+[Grounding evaluation](docs/grounding-evaluation.md) ·
+[Data protection](docs/architecture/data-protection.md)
+
+**`bench --grounding`.** Scores 22 synthetic question families under five
+evidence conditions (supported, counterfactual, swapped subject, unsupported,
+contradicted), each with its own coverage, error and abstention totals. The
+evidence floor `tau` is tuned on the dev families against `--target-risk`
+(default 0.10), frozen with `--threshold-file` to a record pinned to the dev
+cohort digest and evidence budget, and applied once to the held-out families.
+A frozen record from another cohort, system or budget is refused. The report
+stratifies non-literal support, credits counterfactual pairs only when both
+halves are answered, reports distractor rejection and source integrity apart
+from accuracy, and shows each domain beside the lexical fallback. Three
+controls must fire: an answer-string retriever, an evidence-blind reader and
+forged evidence. `--evidence-budget` (default 32) and `--cases-out` are
+optional. It does not run the learned semantic route or a real model.
+
+**`bench --baselines --paired`.** The baseline comparison reported per case,
+with the exact McNemar p-value and a seeded 95% paired bootstrap interval for
+DCR against each baseline. `--cases-out` writes the per-case records.
+
+**Redaction and a source ledger.** `ingest --redact` replaces emails, phone
+numbers, payment cards, US social security numbers, access keys, tokens, JWTs,
+private-key blocks, URL credentials and credential assignments with
+`[REDACTED:<label>]` before storage, including base64, hex, percent-encoded
+and split variants. Names and postal addresses are not detected. With
+`--redact`, `--allowed-use`, `--retention-days`, `--approved-by` or
+`--session`, or when one already exists, ingest records each source in
+`<store>.ledger.json`: origin, allowed use, retention and expiry, approver,
+detector version (`dcr-privacy-v1`), redaction counts and the SHA-256 of what
+was stored. `dcr ledger` lists records, unrecorded sources and records past
+retention.
+
+**`dcr privacy-audit [--strict]`.** Checks the detectors against built-in
+synthetic fixtures (planted against detected, redaction residue, false
+positives on benign look-alikes), then the store's findings and ledger
+coverage. `--strict` exits non-zero on any problem.
+
+**Verified removal.** `dcr forget (--source ID)... | --session ID | --expired`
+rebuilds every derived state from the remaining sources, deletes the semantic
+sidecar, reloads the store from disk and checks that no removed id, citation,
+value or sentence remains in the indexes or the persisted bytes. It exits with
+an error when that check fails. A `.context` container cannot drop objects, so
+`--out NEW` writes the remaining sources to a new container and leaves the old
+one for the operator to destroy. The ledger keeps the removal record, not the
+content.
+
+**Library.** New modules `grounding`, `paired`, `privacy` and `ledger`.
+`SessionRouter::contains` and `SessionRouter::forget`; `forget` refuses while a
+request holds the session. `dcr serve` does not expose it.
+
+### 2026-11-28 — Changed: secret-like test fixtures are assembled at run time
+
+**Repository secret scanners no longer see the fixtures.** The privacy tests
+build their synthetic credential-shaped fixtures from fragments at run time,
+so no complete credential-shaped string sits in the source tree. The fixtures
+are synthetic; none is a live credential. Test-only change.
+
+### 2026-11-22 — Added: bounded Nina context, learned retrieval, scoped sessions
+
+The same work is on `main` as `d20f094` and `dcfff8d`, which did not add a
+changelog entry.
+
+**`dcr context-read`.** Reads one question on stdin and returns compact,
+versioned JSON evidence for one inference request, within `--budget` (1 to
+4096). Each hit carries an id and a provenance path that `dcr explain`
+resolves. The read leaves the store byte-identical. `DCR_EVIDENCE_BYTES` caps
+the combined size of the evidence strings.
+
+**Learned retrieval (optional).** `dcr semantic-index --semantic-model DIR`
+builds a companion index from pinned CPU models (encoder, reranker, extractive
+reader, answerability model), run through the Python named by
+`DCR_SEMANTIC_PYTHON`. `context-read` uses it when present; identical passages
+take one shortlist slot. `ingest` refreshes an existing index. `--lexical-only`
+runs the lexical control on an indexed store. `scripts/bench-semantic.py` is
+the paraphrase benchmark; [use cases](docs/use-cases.md) records its result.
+
+**Fit gate.** `ask --fit-gate` bypasses planning only when history fits and
+every node is observed, unrevised and grounded in source spans. Revisions,
+inferred or computed state and skills now always go through the planner.
+
+**Breaking: `dcr serve` needs an operator session policy.** `serve` refuses to
+start without `--session-policy PATH`, a private (`0600`) file of rows
+`subject workspace read|write expires_unix sha256` holding only credential
+digests. Clients send `AUTH <credential>` and address sessions as
+`<workspace>/<session>`; a credential reaches only its workspace, and only
+`write` may `INGEST`. The listener is loopback-only, the policy is re-read at
+every authentication, and a stop file (default `stop` next to the policy)
+halts the service. The idle read timeout drops from 5 minutes to 10 seconds,
+and a connection takes at most 128 commands.
+[Session access](docs/architecture/data-protection.md#session-access-for-dcr-serve)
+
+**Breaking (library): authorization types.** `ScopedAuthToken` is now a
+verified credential for one workspace, issued by `SessionPolicy`. The
+`PolicyDecisionPoint` and `PolicyEnforcementPoint` decisions take that
+credential, a tool and a workspace. `ContextAwareAuthorization` and
+`FailClosedAuthorizer` are now aliases of `PolicyEnforcementPoint`, and the
+Macaroons-style caveat methods are gone.
 
 ### 2026-10-12 — Fixed: review pass over the cache/skills/sessions release
 

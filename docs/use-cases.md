@@ -118,8 +118,8 @@ the correct evidence first for all 16 basic paraphrases and all 8 challenge
 paraphrases with close distractors. The lexical control recovered zero in
 both sets. Six unrelated questions and six related questions with missing
 answers returned empty working sets. The benchmark also checks a verbatim
-answer at the end of a long sentence under a 25-byte limit, source corrections,
-and index refresh after ingest.
+answer at the end of a long sentence under a 25-byte limit, a store with 75
+copies of one distractor, source corrections, and index refresh after ingest.
 [Setup and benchmark](../README.md#learned-retrieval-for-compact-evidence)
 
 Library callers can also supply a custom `Embedder` to the reference planner.

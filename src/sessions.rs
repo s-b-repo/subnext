@@ -108,6 +108,31 @@ impl SessionRouter {
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
     }
+
+    /// Is a runtime held for this session?
+    pub fn contains(&self, session: &str) -> bool {
+        self.sessions.contains_key(session)
+    }
+
+    /// Delete one session's memory: its runtime, its ingest accounting and its
+    /// LRU slot. Session memory lives only here, so after this returns `true`
+    /// nothing of the session remains in the router. Returns `false`, and
+    /// removes nothing, while a request holds the session — dropping it then
+    /// would leave the in-flight request writing to a runtime nobody can reach.
+    /// An unknown session is already gone and returns `true`.
+    pub fn forget(&mut self, session: &str) -> bool {
+        if self
+            .sessions
+            .get(session)
+            .is_some_and(|runtime| Arc::strong_count(runtime) > 1)
+        {
+            return false;
+        }
+        self.sessions.remove(session);
+        self.ingested_bytes.remove(session);
+        self.lru.retain(|id| id != session);
+        true
+    }
 }
 
 /// A poisoned lock is a panicked turn, not corrupt state — the runtime is

@@ -26,9 +26,11 @@ nav:
       - Decision Policy: architecture/decision-policy.md
       - Provenance: architecture/provenance.md
       - Context integrity: architecture/context-integrity.md
+      - Data protection: architecture/data-protection.md
       - Failure modes: architecture/failure-modes.md
       - Workspace rebuild: architecture/workspace-rebuild.md
   - Implementation: implementation.md
+  - Grounding evaluation: grounding-evaluation.md
   - Comparison: comparison.md
   - Alternatives: alternatives.md
   - Open questions: open-questions.md

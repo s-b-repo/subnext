@@ -135,8 +135,10 @@ printf '%s' 'Where did the cat snooze?' | ./target/release/dcr context-read --st
 ```
 
 `dcr ingest` refreshes an existing index and reuses vectors for unchanged
-records. After writes from another program, run `semantic-index` to refresh
-the index before querying it. Retrieval runs offline after setup. An
+records. Install the full model bundle and rerun `semantic-index` when
+upgrading an index from before the extractive reader was added. After writes
+from another program, run `semantic-index` to refresh the index before
+querying it. Retrieval runs offline after setup. An
 unconfigured store uses lexical retrieval. Pass `--lexical-only` to run that
 control on an indexed store. [Encoder](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) · [Reranker](https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2) · [Extractive reader](https://huggingface.co/deepset/roberta-base-squad2) · [Answerability model](https://huggingface.co/cross-encoder/qnli-distilroberta-base)
 
@@ -145,6 +147,58 @@ Run the compact paraphrase benchmark with the same setup.
 ```bash
 python3 scripts/bench-semantic.py --dcr target/release/dcr --model "$model_dir"
 ```
+
+### Opt-in: grounding evaluation and stored-memory protection
+
+None of these change default output. The default `dcr help` text is unchanged;
+`dcr help-extended` lists them.
+
+```bash
+dcr bench --grounding --threshold-file tau.json --cases-out cases.jsonl
+dcr bench --baselines --paired          # per-case outcomes, McNemar, paired bootstrap
+dcr privacy-audit --store mem.json      # detector coverage, then findings in the store
+dcr ingest --redact --allowed-use context-read --retention-days 30 --store mem.json notes/
+dcr ledger --store mem.json             # records, unrecorded sources, past retention
+dcr forget --source notes/a.md --store mem.json    # or --session ID, --expired
+```
+
+`bench --grounding` scores 22 synthetic question families under five
+evidence conditions: supported, counterfactual (a plausible edited passage
+with a different true answer), swapped subject, unsupported and
+contradicted. Each condition reports its own coverage, error and abstention
+totals. The evidence floor `tau` is tuned against `--target-risk` on the dev
+families, frozen to a file pinned to the dev cohort digest, and applied once
+to the held-out families. The report stratifies answers with and without the
+literal answer phrase and with low question overlap. It shows distractor
+rejection and source integrity separately and reports results per domain
+beside the lexical fallback. Three controls must fire: an answer-string
+retriever fails every non-literal case, an evidence-blind reader gets no
+counterfactual pair, and forged evidence fails integrity. The cohort is
+synthetic and small, and it does not exercise the learned semantic route or a
+real model. [Grounding evaluation](docs/grounding-evaluation.md)
+
+`--redact` removes emails, phone numbers, card numbers, US social security
+numbers, keys, tokens, JWTs, private-key blocks, URL and assignment
+credentials before storage. It also removes base64, hex, percent-encoded and
+split variants. It does not detect names or postal addresses.
+`<store>.ledger.json` records each source's origin, allowed use, retention,
+approver, redaction and stored digest. `privacy-audit --strict` exits non-zero
+on any finding, unrecorded source or expired record. `forget` rebuilds every
+derived state from the remaining sources and deletes the semantic sidecar. It
+then reloads the store and checks the ids, provenance, indexes and persisted
+bytes. `--session` and `--expired` select through the ledger. A `.context`
+container is append-only, so `forget --out NEW` writes the remaining sources to
+a new container. [Data protection](docs/architecture/data-protection.md)
+
+### Serving sessions
+
+`dcr serve` needs `--session-policy PATH`: a private (`0600`) operator file
+with one row per credential, `subject workspace read|write expires_unix
+sha256`, holding only the SHA-256 digest of each 64-character hex credential.
+Clients authenticate with `AUTH <credential>` and address sessions as
+`<workspace>/<session>`. The service binds to loopback only, re-reads the
+policy at every authentication, and stops while the stop file exists.
+[Session access](docs/architecture/data-protection.md#session-access-for-dcr-serve)
 
 ## Also
 
@@ -186,7 +240,7 @@ The runtime now includes modules implementing research-backed improvements:
 - `eviction` — reactivation-aware eviction, partial-session eviction, near-LRU baseline.
 - `scheduler` — combined residency scheduler, cancellable speculative reads, learned tiered placement.
 - `durability` — rollback consistency guard, recoverable session contract, resident KV claims.
-- `authorization` — external PDP/PEP split, scoped tokens, fail-closed default-deny, audit logging.
+- `authorization` — operator session policy, workspace-scoped credentials, PDP/PEP split, default-deny; gates `dcr serve`.
 - `context_assembly` — static header/dynamic trailer, stable ordering, escalation-as-append.
 
 See [`docs/research-improvements.md`](docs/research-improvements.md) for details.

@@ -18,17 +18,38 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dcr::bench::{
-    run_ablation, run_baselines, run_benchmark, run_cache_instrument, run_cache_layout,
-    run_channels, run_consolidation, run_coverage, run_decay, run_fusion, run_multi_hop,
-    run_mutation_probe, run_poison, run_reactivation, run_rebuild, run_recall, run_scaling,
-    run_scaling_diverse, run_stages, run_subject_control, run_sweep, run_tamper,
+    run_ablation, run_baselines, run_baselines_paired, run_benchmark, run_cache_instrument,
+    run_cache_layout, run_channels, run_consolidation, run_coverage, run_decay, run_fusion,
+    run_multi_hop, run_mutation_probe, run_poison, run_reactivation, run_rebuild, run_recall,
+    run_scaling, run_scaling_diverse, run_stages, run_subject_control, run_sweep, run_tamper,
 };
 use dcr::context_store::ContextStore;
 use dcr::demo::run_demo;
 use dcr::discover::{DiscoverOpts, run as run_discover};
 use dcr::graph::DcrError;
+use dcr::ledger::{Ledger, LedgerRecord, RecordStatus};
 use dcr::runtime::Dcr;
 use dcr::scrub::{ScrubOptions, scrub};
+
+/// Usage for the opt-in research and data-protection commands. Kept apart
+/// from `USAGE` so the default help text stays byte-for-byte unchanged.
+const EXTENDED_USAGE: &str = "\
+opt-in commands (not listed in the default help):
+  bench --grounding [--evidence-budget N] [--target-risk R]
+                    [--threshold-file PATH] [--cases-out PATH]
+                              graded evidence outcomes; tau tuned on dev, frozen,
+                              then applied once to held-out families
+  bench --baselines --paired [--cases-out PATH]
+                              per-case outcomes with paired uncertainty
+  privacy-audit [--strict]    detector coverage on synthetic fixtures, then the
+                              store's PII/secret findings and ledger coverage
+  ingest --redact [--allowed-use U] [--retention-days N] [--approved-by NAME]
+         [--session ID] <path>...
+                              redact before storing; record each source in
+                              <store>.ledger.json
+  ledger                      list ledger records, unrecorded and expired sources
+  forget (--source ID)... | --session ID | --expired  [--out NEW_CONTAINER]
+                              remove sources, rebuild derived state, verify";
 
 const DEFAULT_STORE: &str = ".dcr.json";
 const USAGE: &str = "\
@@ -120,6 +141,17 @@ struct Args {
     sessions: usize,
     session_policy: Option<PathBuf>,
     stop_file: Option<PathBuf>,
+    // Opt-in research and data-protection options.
+    target_risk: f64,
+    threshold_file: Option<PathBuf>,
+    cases_out: Option<PathBuf>,
+    evidence_budget: Option<usize>,
+    allowed_use: Option<String>,
+    retention_days: Option<u64>,
+    approved_by: Option<String>,
+    session: Option<String>,
+    sources: Vec<String>,
+    out: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -140,10 +172,63 @@ fn parse_args() -> Result<Args, String> {
     let mut sessions: usize = 256;
     let mut session_policy = None;
     let mut stop_file = None;
+    let mut target_risk = 0.10f64;
+    let mut threshold_file = None;
+    let mut cases_out = None;
+    let mut evidence_budget = None;
+    let mut allowed_use = None;
+    let mut retention_days = None;
+    let mut approved_by = None;
+    let mut session = None;
+    let mut sources = Vec::new();
+    let mut out = None;
 
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
         match arg.as_str() {
+            "--target-risk" => {
+                target_risk = argv
+                    .next()
+                    .ok_or("--target-risk needs a number")?
+                    .parse()
+                    .map_err(|_| "--target-risk must be a number")?;
+                if !(0.0..=1.0).contains(&target_risk) {
+                    return Err("--target-risk must be between 0 and 1".into());
+                }
+            }
+            "--threshold-file" => {
+                threshold_file = Some(PathBuf::from(
+                    argv.next().ok_or("--threshold-file needs a path")?,
+                ))
+            }
+            "--cases-out" => {
+                cases_out = Some(PathBuf::from(argv.next().ok_or("--cases-out needs a path")?))
+            }
+            "--evidence-budget" => {
+                evidence_budget = Some(
+                    argv.next()
+                        .ok_or("--evidence-budget needs a number")?
+                        .parse()
+                        .map_err(|_| "--evidence-budget must be a number")?,
+                )
+            }
+            "--allowed-use" => {
+                allowed_use = Some(argv.next().ok_or("--allowed-use needs a value")?)
+            }
+            "--retention-days" => {
+                retention_days = Some(
+                    argv.next()
+                        .ok_or("--retention-days needs a number")?
+                        .parse()
+                        .map_err(|_| "--retention-days must be a number")?,
+                )
+            }
+            "--approved-by" => {
+                approved_by = Some(argv.next().ok_or("--approved-by needs a name")?)
+            }
+            "--session" => session = Some(argv.next().ok_or("--session needs an id")?),
+            "--source" => sources.push(argv.next().ok_or("--source needs an id or path")?),
+            "--out" => out = Some(PathBuf::from(argv.next().ok_or("--out needs a path")?)),
             "--store" => store = PathBuf::from(argv.next().ok_or("--store needs a path")?),
             "--replica" => {
                 replicas.push(PathBuf::from(argv.next().ok_or("--replica needs a path")?))
@@ -241,6 +326,16 @@ fn parse_args() -> Result<Args, String> {
         sessions,
         session_policy,
         stop_file,
+        target_risk,
+        threshold_file,
+        cases_out,
+        evidence_budget,
+        allowed_use,
+        retention_days,
+        approved_by,
+        session,
+        sources,
+        out,
     })
 }
 
@@ -356,6 +451,21 @@ fn run() -> Result<(), String> {
 
     match args.command.as_str() {
         "ingest" => {
+            // Opt-in: redaction and the source ledger. Without these flags and
+            // without an existing ledger, ingest behaves exactly as before.
+            let redact = args.flags.iter().any(|f| f == "--redact");
+            let ledger_path = Ledger::path_for(&args.store);
+            let ledger_wanted = redact
+                || args.allowed_use.is_some()
+                || args.retention_days.is_some()
+                || args.approved_by.is_some()
+                || args.session.is_some()
+                || ledger_path.exists();
+            let mut ledger = if ledger_wanted {
+                Ledger::load(&ledger_path)?
+            } else {
+                Ledger::default()
+            };
             let mut runtime = open(&args.store, args.budget).map_err(to_err)?;
             let mut total = 0usize;
             for pattern in &args.positional {
@@ -364,11 +474,57 @@ fn run() -> Result<(), String> {
                     eprintln!("no match: {pattern}");
                 }
                 for path in matches {
-                    let result = runtime.ingest_file(&path).map_err(to_err)?;
+                    let mut redacted = None;
+                    let result = if ledger_wanted {
+                        let text = std::fs::read_to_string(&path)
+                            .map_err(|e| to_err(DcrError::Io(e.to_string())))?;
+                        let redaction = redact.then(|| dcr::privacy::redact(&text));
+                        let stored = redaction.as_ref().map_or(text.as_str(), |r| r.text.as_str());
+                        let name = path.display().to_string();
+                        let result = runtime
+                            .ingest_with_source(stored, Some(&name), Some(name.clone()))
+                            .map_err(to_err)?;
+                        let now = dcr::ledger::now_unix();
+                        ledger.record(LedgerRecord {
+                            source_id: name.clone(),
+                            origin: name,
+                            session: args.session.clone(),
+                            allowed_use: args
+                                .allowed_use
+                                .clone()
+                                .unwrap_or_else(|| "unspecified".to_string()),
+                            retention_days: args.retention_days,
+                            expires_at: args
+                                .retention_days
+                                .map(|d| now.saturating_add(d.saturating_mul(86_400))),
+                            approved_by: args.approved_by.clone(),
+                            recorded_at: now,
+                            redaction_applied: redact,
+                            redaction_policy: redact
+                                .then(|| dcr::privacy::POLICY_VERSION.to_string()),
+                            redaction_counts: redaction
+                                .as_ref()
+                                .map(|r| r.counts())
+                                .unwrap_or_default(),
+                            content_sha256: dcr::sha256(stored.as_bytes()).to_hex(),
+                            status: RecordStatus::Active,
+                            removed_at: None,
+                            removal_verified: None,
+                        });
+                        redacted = redaction.map(|r| r.counts());
+                        result
+                    } else {
+                        runtime.ingest_file(&path).map_err(to_err)?
+                    };
                     total += result.nodes.len();
                     println!("{}: {}", path.display(), result.summary());
                     for (old, new) in &result.contradictions {
                         println!("  contradiction: {old} superseded by {new}");
+                    }
+                    if let Some(counts) = redacted.filter(|c| !c.is_empty()) {
+                        let labels: Vec<String> =
+                            counts.iter().map(|(k, v)| format!("{k}×{v}")).collect();
+                        println!("  redacted before storing: {}", labels.join(", "));
                     }
                 }
             }
@@ -376,6 +532,129 @@ fn run() -> Result<(), String> {
             dcr::semantic::refresh(&runtime, &args.store)
                 .map_err(|error| format!("Memory saved. Semantic index refresh failed: {error}"))?;
             println!("\n{total} state nodes; store: {}", args.store.display());
+            if ledger_wanted {
+                ledger.save(&ledger_path)?;
+                println!(
+                    "ledger: {} ({} records)",
+                    ledger_path.display(),
+                    ledger.records.len()
+                );
+            }
+        }
+        "help-extended" => println!("{EXTENDED_USAGE}"),
+        "privacy-audit" => {
+            let strict = args.flags.iter().any(|f| f == "--strict");
+            let audit = dcr::privacy::audit_fixtures();
+            print!("{audit}");
+            let mut problems = usize::from(!audit.complete());
+            if args.store.is_file() || container_exists(&args.store) {
+                let runtime = open(&args.store, args.budget).map_err(to_err)?;
+                let store_audit = dcr::privacy::audit_runtime(&runtime);
+                println!("\nstore {}", args.store.display());
+                print!("{store_audit}");
+                problems += store_audit.findings();
+                let ledger_path = Ledger::path_for(&args.store);
+                if ledger_path.exists() {
+                    let ledger = Ledger::load(&ledger_path)?;
+                    let unrecorded = ledger.unrecorded(&runtime);
+                    let expired = ledger.expired(dcr::ledger::now_unix());
+                    println!(
+                        "ledger {}: {} records · {} stored sources without an active record · {} past retention",
+                        ledger_path.display(),
+                        ledger.records.len(),
+                        unrecorded.len(),
+                        expired.len()
+                    );
+                    for id in &unrecorded {
+                        println!("  unrecorded: {id}");
+                    }
+                    for record in &expired {
+                        println!("  past retention: {}", record.source_id);
+                    }
+                    problems += unrecorded.len() + expired.len();
+                } else {
+                    println!("no ledger at {}", ledger_path.display());
+                }
+            } else {
+                println!("\nno store at {} — fixture audit only", args.store.display());
+            }
+            if strict && problems > 0 {
+                return Err(format!("privacy audit: {problems} problem(s)"));
+            }
+        }
+        "ledger" => {
+            let ledger_path = Ledger::path_for(&args.store);
+            let ledger = Ledger::load(&ledger_path)?;
+            if ledger.records.is_empty() {
+                println!("no ledger records at {}", ledger_path.display());
+            } else {
+                print!("{ledger}");
+            }
+            if args.store.is_file() || container_exists(&args.store) {
+                let runtime = open(&args.store, args.budget).map_err(to_err)?;
+                for id in ledger.unrecorded(&runtime) {
+                    println!("unrecorded: {id}");
+                }
+            }
+            for record in ledger.expired(dcr::ledger::now_unix()) {
+                println!("past retention: {}", record.source_id);
+            }
+        }
+        "forget" => {
+            let expired = args.flags.iter().any(|f| f == "--expired");
+            if args.sources.is_empty() && args.session.is_none() && !expired {
+                return Err(format!(
+                    "forget needs --source ID, --session ID or --expired\n\n{EXTENDED_USAGE}"
+                ));
+            }
+            if !args.store.is_file() && !container_exists(&args.store) {
+                return Err(format!("no context store at {}", args.store.display()));
+            }
+            let runtime = open(&args.store, args.budget).map_err(to_err)?;
+            let ledger_path = Ledger::path_for(&args.store);
+            let mut ledger = Ledger::load(&ledger_path)?;
+            let now = dcr::ledger::now_unix();
+            let ids = dcr::ledger::select_sources(
+                &runtime,
+                &ledger,
+                &args.sources,
+                args.session.as_deref(),
+                expired.then_some(now),
+            );
+            if ids.is_empty() {
+                return Err("no stored source matches; nothing removed".into());
+            }
+            let container_out = if is_container(&args.store) {
+                Some(args.out.as_deref().ok_or(
+                    "a .context container is append-only and hash-chained: pass --out NEW to \
+                     write the remaining sources to a new container",
+                )?)
+            } else {
+                if args.out.is_some() {
+                    return Err("--out applies to .context containers only".into());
+                }
+                None
+            };
+            let report =
+                dcr::ledger::remove_and_verify(&runtime, &ids, &args.store, container_out)?;
+            println!("{report}");
+            if !ledger.records.is_empty() {
+                ledger.mark_removed(&ids, now, report.verified());
+                let target = container_out.map_or(ledger_path.clone(), Ledger::path_for);
+                ledger.save(&target)?;
+                println!("ledger updated: {}", target.display());
+            }
+            if let Some(out) = container_out {
+                println!(
+                    "the remaining sources are in {}; the old container {} still holds the removed \
+                     objects in its history — destroy it once you have checked the new one",
+                    out.display(),
+                    args.store.display()
+                );
+            }
+            if !report.verified() {
+                return Err("removal could not be verified".into());
+            }
         }
         "ask" => {
             let query = args.positional.first().ok_or("ask needs a query")?;
@@ -758,6 +1037,17 @@ fn run() -> Result<(), String> {
                 run_coverage(&[100, 300, 1000, 3000], args.budget).map_err(to_err)?;
             } else if has("--poison") {
                 run_poison(args.budget).map_err(to_err)?;
+            } else if has("--grounding") {
+                dcr::grounding::run_grounding(
+                    args.evidence_budget
+                        .unwrap_or(dcr::grounding::EVIDENCE_BUDGET),
+                    args.target_risk,
+                    args.threshold_file.as_deref(),
+                    args.cases_out.as_deref(),
+                )?;
+            } else if has("--baselines") && has("--paired") {
+                run_baselines_paired(args.turns, args.budget, args.cases_out.as_deref())
+                    .map_err(to_err)?;
             } else if has("--baselines") {
                 run_baselines(args.turns, args.budget).map_err(to_err)?;
             } else if has("--rebuild") {

@@ -1083,7 +1083,7 @@ impl Dcr {
         Ok(())
     }
 
-    fn reindex(&mut self, idx: NodeIdx) {
+    pub(crate) fn reindex(&mut self, idx: NodeIdx) {
         let mut ctx = IngestCtx {
             raw: &mut self.raw,
             graph: &mut self.graph,
@@ -1772,7 +1772,7 @@ fn node_object(node: &Node) -> Json {
     )
 }
 
-fn node_to_json(node: &Node) -> Json {
+pub(crate) fn node_to_json(node: &Node) -> Json {
     let derivation = match &node.meta.derivation {
         Some(d) => Json::obj(vec![
             ("name", Json::str(&d.name)),
@@ -1843,7 +1843,7 @@ fn node_to_json(node: &Node) -> Json {
     ])
 }
 
-fn node_from_json(data: &Json) -> Node {
+pub(crate) fn node_from_json(data: &Json) -> Node {
     let meta_json = data.get("meta");
     let get_meta = |key: &str| meta_json.and_then(|m| m.get(key));
     let derivation = get_meta("derivation").and_then(|d| {
