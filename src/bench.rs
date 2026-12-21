@@ -3586,11 +3586,17 @@ pub fn run_paraphrase_retrieval(budget: usize) -> Result<ParaphraseMetrics, DcrE
         tfidf_rt.ingest(&full, Some(doc_id))?;
     }
     let refit_count = tfidf_rt.refit_tfidf();
-    // Map each doc_id to its graph node index via source metadata for exact scoring.
+    // Map each doc_id to its graph node indices via source_spans -> RawStore.doc_id
+    // (mirroring discover.rs; heuristic claim nodes do not populate meta.source).
     let node_ids_for = |rt: &Dcr, doc_id: &str| -> HashSet<usize> {
         let mut set = HashSet::new();
         for (idx, node) in rt.graph.nodes().iter().enumerate() {
-            if node.meta.source.as_deref() == Some(doc_id) {
+            let from_span = node.source_spans.iter().any(|sid| {
+                rt.raw
+                    .span_by_id(sid)
+                    .is_some_and(|sp| sp.doc_id == doc_id)
+            });
+            if from_span || node.meta.source.as_deref() == Some(doc_id) {
                 set.insert(idx);
             }
         }
@@ -3676,13 +3682,89 @@ pub fn run_paraphrase_retrieval(budget: usize) -> Result<ParaphraseMetrics, DcrE
         probes.len(),
         probes.len()
     );
+    // Harder boilerplate-heavy contrast set: every document repeats a shared
+    // 24-term operational header plus 1-2 distractor terms shared across half
+    // the corpus, while each query mentions boilerplate + distractor + 1 rare
+    // discriminating domain term.
+    let heavy_header = "platform incident escalation playbook standard procedure cluster \
+                        monitoring telemetry dashboard alerting rotation triage ticket \
+                        scheduler container orchestrator ingress gateway metrics latency \
+                        backlog handbook audit snapshot";
+    let skewed_docs: &[(&str, &str)] = &[
+        ("skew-0", "alpha shared-net shared-db shared-auth cargo"),
+        ("skew-1", "alpha shared-net shared-db shared-auth npmjs"),
+        ("skew-2", "alpha shared-net shared-db shared-auth pypi"),
+        ("skew-3", "alpha shared-net shared-db shared-auth gomod"),
+        ("skew-4", "alpha shared-net shared-db shared-auth maven"),
+        ("skew-5", "beta shared-net shared-db shared-auth nuget"),
+        ("skew-6", "beta shared-net shared-db shared-auth rubygems"),
+        ("skew-7", "beta shared-net shared-db shared-auth composer"),
+        ("skew-8", "beta shared-net shared-db shared-auth pubdev"),
+        ("skew-9", "beta shared-net shared-db shared-auth hexpm"),
+    ];
+    let skewed_texts: Vec<String> = skewed_docs
+        .iter()
+        .map(|(_, b)| format!("{heavy_header} {b}"))
+        .collect();
+    let skewed_probes: &[(&str, &str)] = &[
+        ("skew-0", "alpha shared-net shared-db cargo"),
+        ("skew-1", "alpha shared-net shared-db npmjs"),
+        ("skew-2", "alpha shared-net shared-db pypi"),
+        ("skew-3", "alpha shared-net shared-db gomod"),
+        ("skew-4", "alpha shared-net shared-db maven"),
+        ("skew-5", "beta shared-net shared-db nuget"),
+        ("skew-6", "beta shared-net shared-db rubygems"),
+        ("skew-7", "beta shared-net shared-db composer"),
+        ("skew-8", "beta shared-net shared-db pubdev"),
+        ("skew-9", "beta shared-net shared-db hexpm"),
+    ];
+    let skewed_tfidf = crate::embed::TfidfEmbedder::fit(&skewed_texts, crate::embed::DIM);
+    let score_skewed = |emb: &dyn crate::embed::Embedder| -> (usize, usize, f64) {
+        let doc_vecs: Vec<Vec<f32>> = skewed_texts.iter().map(|t| emb.embed(t)).collect();
+        let (mut top1, mut top3, mut rr_sum) = (0usize, 0usize, 0.0f64);
+        for &(target, query) in skewed_probes {
+            let qv = emb.embed(query);
+            let mut scored: Vec<(usize, f32)> = doc_vecs
+                .iter()
+                .enumerate()
+                .map(|(i, dv)| (i, crate::embed::cosine(&qv, dv)))
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            if let Some(pos) = scored
+                .iter()
+                .position(|(i, _)| skewed_docs[*i].0 == target)
+            {
+                if pos == 0 {
+                    top1 += 1;
+                }
+                if pos < 3 {
+                    top3 += 1;
+                }
+                rr_sum += 1.0 / (pos as f64 + 1.0);
+            }
+        }
+        (top1, top3, rr_sum / skewed_probes.len().max(1) as f64)
+    };
+    let (sh1, sh3, shmrr) = score_skewed(&hash_emb);
+    let (st1, st3, stmrr) = score_skewed(&skewed_tfidf);
+    println!("  boilerplate-skewed contrast (shared 24-word header + 3 shared distractors + 1 rare term):");
+    println!(
+        "    hashing : top1={sh1}/{}  top3={sh3}/{}  MRR={shmrr:.3}",
+        skewed_probes.len(),
+        skewed_probes.len()
+    );
+    println!(
+        "    tf-idf  : top1={st1}/{}  top3={st3}/{}  MRR={stmrr:.3}",
+        skewed_probes.len(),
+        skewed_probes.len()
+    );
     Ok(ParaphraseMetrics {
         cases: probes.len(),
-        hashing_top1: dh1,
-        hashing_top3: dh3,
-        hashing_mrr: dhmrr,
-        tfidf_top1: dt1,
-        tfidf_top3: dt3,
-        tfidf_mrr: dtmrr,
+        hashing_top1: h1,
+        hashing_top3: h3,
+        hashing_mrr: hmrr,
+        tfidf_top1: t1,
+        tfidf_top3: t3,
+        tfidf_mrr: tmrr,
     })
 }
