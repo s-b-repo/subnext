@@ -650,6 +650,14 @@ pub struct StateIndexer {
     /// span id → evidence node id. Evidence nodes are created lazily, one per
     /// referenced span.
     pub evidence_by_span: HashMap<String, String>,
+    /// Set-preserving 4-char inverted index mapping each Fresh claim's needle
+    /// prefix (`value`, `key`, `key_spaced` >= 4 chars) to candidate node indices.
+    claim_prefix4: HashMap<[char; 4], Vec<NodeIdx>>,
+    /// Set-preserving 4-char inverted index mapping every 4-char window of a
+    /// Fresh claim's lowercased value to candidate node indices.
+    claim_value_4grams: HashMap<[char; 4], Vec<NodeIdx>>,
+    /// Graph length at which the two 4-char indexes were last synchronized.
+    ref_index_len: usize,
 }
 
 impl Default for StateIndexer {
@@ -660,11 +668,73 @@ impl Default for StateIndexer {
             reference_linking: true,
             eager_span_vectors: false,
             evidence_by_span: HashMap::new(),
+            claim_prefix4: HashMap::new(),
+            claim_value_4grams: HashMap::new(),
+            ref_index_len: 0,
         }
     }
 }
 
+fn prefix4(s: &str) -> Option<[char; 4]> {
+    let mut it = s.chars();
+    Some([it.next()?, it.next()?, it.next()?, it.next()?])
+}
+
+fn for_each_4gram(s: &str, mut f: impl FnMut([char; 4])) {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 4 {
+        return;
+    }
+    for win in chars.windows(4) {
+        f([win[0], win[1], win[2], win[3]]);
+    }
+}
+
 impl StateIndexer {
+    fn ensure_ref_indexes(&mut self, graph: &MemoryGraph) {
+        if self.ref_index_len == graph.len() {
+            return;
+        }
+        if self.ref_index_len > graph.len() {
+            self.claim_prefix4.clear();
+            self.claim_value_4grams.clear();
+            self.ref_index_len = 0;
+        }
+        for i in self.ref_index_len..graph.len() {
+            let idx = NodeIdx::from(i);
+            self.index_claim_for_refs(graph.node(idx), idx);
+        }
+        self.ref_index_len = graph.len();
+    }
+
+    fn index_claim_for_refs(&mut self, node: &Node, idx: NodeIdx) {
+        if node.kind != Kind::Claim || node.status != Status::Fresh {
+            return;
+        }
+        let val = node.value.to_lowercase();
+        let mut seen = Vec::new();
+        for_each_4gram(&val, |g| {
+            if !seen.contains(&g) {
+                seen.push(g);
+                self.claim_value_4grams.entry(g).or_default().push(idx);
+            }
+        });
+        if let Some(key_raw) = &node.key {
+            let key = key_raw.to_lowercase();
+            let key_spaced = key.replace('.', " ");
+            let mut pseen = Vec::new();
+            for needle in [val.trim(), key.trim(), key_spaced.trim()] {
+                if needle.chars().count() >= 4 {
+                    if let Some(p4) = prefix4(needle) {
+                        if !pseen.contains(&p4) {
+                            pseen.push(p4);
+                            self.claim_prefix4.entry(p4).or_default().push(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
     pub fn ingest(
         &mut self,
         ctx: &mut IngestCtx<'_>,
@@ -704,17 +774,6 @@ impl StateIndexer {
     ) -> Result<Option<NodeIdx>, DcrError> {
         let evidence = self.evidence_node(ctx, span_id, span_text)?;
         let evidence_id = ctx.graph.node(evidence).id.clone();
-        // Ingest cost, honestly: after the live_by_key change `duplicate` /
-        // `conflicts` are O(live) and no longer the dominant term. `reference_links`
-        // (and `backfill_references` below) still scan every node per admitted fact.
-        // A load-independent count settles the shape the noisy wall-clock could not:
-        // node-visits across these two scans grow quadratically — x3.95 for a 2x
-        // corpus and x8.57 for 3x, per-fact visits scaling ~linearly with N (measured
-        // at 1k/3k/6k standard turns). So ingest WORK here is O(N^2) even though the
-        // measured *time* exponent is not robust under concurrent load. This is the
-        // larger, unsolved cost; a prior SET-NARROWING inverted-index attempt on it
-        // was reverted as behaviour-changing (this index is set-preserving, which is
-        // the difference — see git history). Not addressed here.
         let links = match self.reference_linking {
             true => self.reference_links(ctx.graph, &proposal.value, span_id),
             false => Vec::new(),
@@ -856,7 +915,7 @@ impl StateIndexer {
     /// this the graph stays a star however good the planner is, and a probe
     /// needing two hops fails with graph expansion switched on or off, which is
     /// exactly what the multi-hop set showed.
-    fn backfill_references(&self, ctx: &mut IngestCtx<'_>, new_idx: NodeIdx) {
+    fn backfill_references(&mut self, ctx: &mut IngestCtx<'_>, new_idx: NodeIdx) {
         let new_node = ctx.graph.node(new_idx);
         if new_node.kind != Kind::Claim {
             return;
@@ -867,27 +926,37 @@ impl StateIndexer {
         };
         let key = key.to_lowercase();
         let key_spaced = key.replace('.', " ");
-        let mut needles: Vec<&str> = vec![key.as_str(), key_spaced.as_str()];
+        let mut needles: Vec<String> = vec![key, key_spaced];
         needles.retain(|n| n.chars().count() >= 4);
         if needles.is_empty() {
             return;
         }
-        let mentioners: Vec<NodeIdx> = ctx
-            .graph
-            .nodes()
-            .iter()
-            .enumerate()
-            .filter(|(_, other)| {
+        self.ensure_ref_indexes(ctx.graph);
+        // Set-preserving candidate lookup: `other.value.contains(needle)` implies
+        // `needle[0..4]` is present in `other.value`'s 4-grams.
+        let mut cand: Vec<NodeIdx> = Vec::new();
+        for n in &needles {
+            if let Some(p4) = prefix4(n) {
+                if let Some(list) = self.claim_value_4grams.get(&p4) {
+                    cand.extend_from_slice(list);
+                }
+            }
+        }
+        cand.sort_unstable();
+        cand.dedup();
+        let mentioners: Vec<NodeIdx> = cand
+            .into_iter()
+            .filter(|&i| {
+                let other = ctx.graph.node(i);
                 other.kind == Kind::Claim
                     && other.status == Status::Fresh
                     && other.id != new_id
                     && !other.dependencies.contains(&new_id)
                     && {
                         let hay = other.value.to_lowercase();
-                        needles.iter().any(|n| hay.contains(n))
+                        needles.iter().any(|n| hay.contains(n.as_str()))
                     }
             })
-            .map(|(i, _)| NodeIdx::from(i))
             .collect();
         for m in mentioners {
             ctx.graph.add_edge(m, new_idx, EdgeType::DerivedFrom);
@@ -899,24 +968,28 @@ impl StateIndexer {
     ///
     /// Without this the graph is a star — every node hanging off its own
     /// evidence span — and `explain()` on a decision stops one hop down.
-    /// Matching on the *value* of an existing claim is conservative but real.
-    fn reference_links(&self, graph: &MemoryGraph, value: &str, span_id: &str) -> Vec<String> {
+    /// Uses a set-preserving 4-char prefix inverted index so any substring
+    /// match is guaranteed to be visited without scanning every node.
+    fn reference_links(&mut self, graph: &MemoryGraph, value: &str, span_id: &str) -> Vec<String> {
         let haystack = value.to_lowercase();
+        self.ensure_ref_indexes(graph);
+        let mut cand: Vec<NodeIdx> = Vec::new();
+        for_each_4gram(&haystack, |g| {
+            if let Some(list) = self.claim_prefix4.get(&g) {
+                cand.extend_from_slice(list);
+            }
+        });
+        cand.sort_unstable();
+        cand.dedup();
         let mut matches: Vec<(usize, String)> = Vec::new();
-        for node in graph.nodes() {
+        for idx in cand {
+            let node = graph.node(idx);
             if node.kind != Kind::Claim || node.status != Status::Fresh || node.key.is_none() {
                 continue;
             }
             if node.source_spans.iter().any(|s| s == span_id) {
                 continue;
             }
-            // Match the referenced node's value *or* its subject key. Only the
-            // value was tried before, which meant a chain written the way people
-            // actually write one — "failures were traced to alpha-checkout",
-            // then "alpha-checkout is owned by team-payments" — was never
-            // linked: the mention is of the second node's key, not its value.
-            // That is why the ablation reported reference linking as having no
-            // effect. It was not weak, it was unreachable.
             let value = node.value.to_lowercase();
             let key = node.key.clone().unwrap_or_default().to_lowercase();
             let key_spaced = key.replace('.', " ");
