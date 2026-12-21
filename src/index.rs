@@ -281,14 +281,20 @@ impl VectorIndex {
         self.add(id, hashing_embed(text, DIM));
     }
 
-    /// Re-embed every id added via `add_text` under an IDF
-    /// table fitted on those texts, so distinctive tokens outweigh corpus-common
-    /// ones in the vector channel. Queries must then be embedded with the same
-    /// table (`tfidf_embed`); mixing tables compares unlike vectors. Raw-vector
-    /// ids are untouched. Returns how many vectors were refit.
-    pub fn refit_tfidf(&mut self) -> usize {
+    /// Store `vector` while retaining `text` so a later [`Self::refit_tfidf`]
+    /// or [`Self::refit_tfidf_with_table`] can re-embed this entry without
+    /// changing default hashing behaviour before refit is called.
+    pub fn add_text_with_vector(&mut self, id: usize, text: &str, vector: Vec<f32>) {
+        self.texts.insert(id, text.to_string());
+        self.add(id, vector);
+    }
+
+    /// Re-embed every id added via `add_text` or `add_text_with_vector` under
+    /// an IDF table fitted on those texts, returning `(refit_count, idf_table)`
+    /// so callers embed queries in the exact same vector space.
+    pub fn refit_tfidf_with_table(&mut self) -> (usize, HashMap<String, f32>) {
         if self.texts.is_empty() {
-            return 0;
+            return (0, HashMap::new());
         }
         let texts: Vec<String> = self.texts.values().cloned().collect();
         let idf = idf_table(&texts);
@@ -306,7 +312,16 @@ impl VectorIndex {
             self.vectors.insert(id, vector);
             refit += 1;
         }
-        refit
+        (refit, idf)
+    }
+
+    /// Re-embed every id added via `add_text` under an IDF
+    /// table fitted on those texts, so distinctive tokens outweigh corpus-common
+    /// ones in the vector channel. Queries must then be embedded with the same
+    /// table (`tfidf_embed`); mixing tables compares unlike vectors. Raw-vector
+    /// ids are untouched. Returns how many vectors were refit.
+    pub fn refit_tfidf(&mut self) -> usize {
+        self.refit_tfidf_with_table().0
     }
 
     pub fn remove(&mut self, id: usize) {
@@ -400,6 +415,10 @@ pub struct HybridIndex {
     node_vector: VectorIndex,
     span_lexical: LexicalIndex,
     span_vector: VectorIndex,
+    /// Corpus-fitted IDF table active on `node_vector` after
+    /// [`Self::refit_node_tfidf`]. Kept alongside the index so queries are
+    /// embedded in the exact space the stored vectors occupy.
+    node_idf: Option<HashMap<String, f32>>,
     pub lexical_weight: f32,
     /// How the two channels are combined. `Linear` by default.
     pub fusion: Fusion,
@@ -412,6 +431,7 @@ impl Default for HybridIndex {
             node_vector: VectorIndex::default(),
             span_lexical: LexicalIndex::default(),
             span_vector: VectorIndex::default(),
+            node_idf: None,
             lexical_weight: 0.55,
             fusion: Fusion::Linear,
         }
@@ -421,7 +441,40 @@ impl Default for HybridIndex {
 impl HybridIndex {
     pub fn add_node(&mut self, idx: usize, text: &str, vector: Vec<f32>) {
         self.node_lexical.add(idx, text);
-        self.node_vector.add(idx, vector);
+        // When TF-IDF has already been refit on this index, embed new nodes
+        // with the active table while keeping the raw text for the next refit;
+        // otherwise keep the caller's vector unchanged for compatibility.
+        if let Some(idf) = &self.node_idf {
+            let tfidf_vec = tfidf_embed(text, DIM, idf);
+            self.node_vector.add_text_with_vector(idx, text, tfidf_vec);
+        } else {
+            self.node_vector.add_text_with_vector(idx, text, vector);
+        }
+    }
+
+    /// Fit an IDF table over every indexed node's retained text, re-embed the
+    /// node vector channel in that space, and activate it for subsequent
+    /// [`Self::query_vector`] and [`Self::add_node`] calls.
+    pub fn refit_node_tfidf(&mut self) -> usize {
+        let (count, idf) = self.node_vector.refit_tfidf_with_table();
+        if count > 0 {
+            self.node_idf = Some(idf);
+        }
+        count
+    }
+
+    /// True once [`Self::refit_node_tfidf`] has fitted an active IDF table.
+    pub fn has_tfidf(&self) -> bool {
+        self.node_idf.is_some()
+    }
+
+    /// Embed a node query in the exact vector space currently stored in
+    /// `node_vector` (corpus-fitted TF-IDF after refit, hashing otherwise).
+    pub fn query_vector(&self, query: &str) -> Vec<f32> {
+        match &self.node_idf {
+            Some(idf) => tfidf_embed(query, DIM, idf),
+            None => hashing_embed(query, DIM),
+        }
     }
 
     pub fn remove_node(&mut self, idx: usize) {
@@ -552,7 +605,7 @@ impl HybridIndex {
 
     /// How many node vectors a query would score, for the scaling table.
     pub fn node_probe_width(&self, query: &str, k: usize) -> (usize, usize) {
-        let v = crate::embed::hashing_embed(query, crate::embed::DIM);
+        let v = self.query_vector(query);
         (self.node_vector.probe_width(&v, k), self.node_vector.len())
     }
 

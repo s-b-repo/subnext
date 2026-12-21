@@ -3462,3 +3462,227 @@ pub fn run_recall(sizes: &[usize], budget: usize) -> Result<(), DcrError> {
     );
     Ok(())
 }
+
+/// One vocabulary-mismatch / rare-term probe for [`run_paraphrase_retrieval`].
+/// Every document avoids the `NOISE` generator tokens from `build_corpus`
+/// (addresses negative-result ledger N-23).
+#[derive(Debug, Clone, Copy)]
+pub struct ParaphraseMetrics {
+    pub cases: usize,
+    pub hashing_top1: usize,
+    pub hashing_top3: usize,
+    pub hashing_mrr: f64,
+    pub tfidf_top1: usize,
+    pub tfidf_top3: usize,
+    pub tfidf_mrr: f64,
+}
+
+/// Compare the hashing embedder vs corpus-fitted TF-IDF on a clean set of
+/// multi-document technical notes where common boilerplate terms are shared
+/// across every note and each target is distinguished by morphological /
+/// paraphrase overlap with rare domain terms.
+pub fn run_paraphrase_retrieval(budget: usize) -> Result<ParaphraseMetrics, DcrError> {
+    let common = "service runtime subsystem module deployment operational checklist review status";
+    let docs: &[(&str, &str)] = &[
+        (
+            "cargo-lockfile",
+            "Rust Cargo manifest dependency version pinning lockfile reconciliation prevents \
+             unexpected transitive upgrades during offline compilation and reproducible builds.",
+        ),
+        (
+            "npm-audit",
+            "JavaScript Node workspace package registry integrity hashes and lockfile pruning \
+             block compromised transitive packages in frontend pipelines.",
+        ),
+        (
+            "python-wheels",
+            "Python pyproject wheels virtualenv resolver hashes constrain pinned interpreters \
+             and avoid unverified source tarballs inside airgapped build hosts.",
+        ),
+        (
+            "go-checksums",
+            "Golang vendor directory checksum database verification detects altered repository \
+             tags before static binary linking executes.",
+        ),
+        (
+            "tls-rotation",
+            "Certificate renewal automation rotates expired leaf credentials and verifies \
+             OCSP stapling chains across reverse proxy listeners.",
+        ),
+        (
+            "sqlite-wal",
+            "Embedded relational database write-ahead logging checkpoints prevent torn writes \
+             when concurrent reader connections query historical sessions.",
+        ),
+        (
+            "seccomp-sandbox",
+            "Process isolation profile restricts forbidden kernel syscalls and drops ambient \
+             capabilities before executing untrusted verification snippets.",
+        ),
+        (
+            "merkle-audit",
+            "Cryptographic digest chaining links immutable snapshots so silent byte corruption \
+             or truncated archives are detected during verification scans.",
+        ),
+        (
+            "gpu-vram",
+            "Accelerator framebuffer budgeting accounts for parameter precision gradients and \
+             optimizer moments prior to scheduling large training batches.",
+        ),
+        (
+            "kv-prefix",
+            "Prompt caching preserves identical leading headers across turns while appending \
+             escalated evidence trailers so reuse ratios stay predictable.",
+        ),
+    ];
+    let probes: &[(&str, &str)] = &[
+        (
+            "cargo-lockfile",
+            "service runtime operational checklist reproducible offline rust compiling pinned dependencies",
+        ),
+        (
+            "npm-audit",
+            "service runtime operational checklist compromised frontend node packages integrity hash",
+        ),
+        (
+            "python-wheels",
+            "service runtime operational checklist airgapped pyproject wheel interpreter constraints",
+        ),
+        (
+            "go-checksums",
+            "service runtime operational checklist altered golang tags static linking checksum",
+        ),
+        (
+            "tls-rotation",
+            "service runtime operational checklist renewing expired proxy certificates ocsp stapling",
+        ),
+        (
+            "sqlite-wal",
+            "service runtime operational checklist torn relational writes concurrent wal checkpoint",
+        ),
+        (
+            "seccomp-sandbox",
+            "service runtime operational checklist isolating untrusted snippets restricted syscalls",
+        ),
+        (
+            "merkle-audit",
+            "service runtime operational checklist detecting corrupted archives chained digests",
+        ),
+        (
+            "gpu-vram",
+            "service runtime operational checklist budgeting accelerator memory optimizer gradients",
+        ),
+        (
+            "kv-prefix",
+            "service runtime operational checklist caching leading prompt headers appended trailers",
+        ),
+    ];
+
+    let mut hash_rt = Dcr::new(budget);
+    let mut tfidf_rt = Dcr::new(budget);
+    for (doc_id, body) in docs {
+        let full = format!("{doc_id}: {common} {body}");
+        hash_rt.ingest(&full, Some(doc_id))?;
+        tfidf_rt.ingest(&full, Some(doc_id))?;
+    }
+    let refit_count = tfidf_rt.refit_tfidf();
+    // Map each doc_id to its graph node index via source metadata for exact scoring.
+    let node_ids_for = |rt: &Dcr, doc_id: &str| -> HashSet<usize> {
+        let mut set = HashSet::new();
+        for (idx, node) in rt.graph.nodes().iter().enumerate() {
+            if node.meta.source.as_deref() == Some(doc_id) {
+                set.insert(idx);
+            }
+        }
+        set
+    };
+    let score_arm = |rt: &Dcr| -> (usize, usize, f64) {
+        let (mut top1, mut top3, mut rr_sum) = (0usize, 0usize, 0.0f64);
+        for &(target, query) in probes {
+            let qv = rt.index.query_vector(query);
+            let (_, vec_hits) = rt.index.channels(Namespace::Node, query, &qv, 10);
+            let want = node_ids_for(rt, target);
+            if let Some(rank_idx) = vec_hits.iter().position(|(idx, _)| want.contains(idx)) {
+                if rank_idx == 0 {
+                    top1 += 1;
+                }
+                if rank_idx < 3 {
+                    top3 += 1;
+                }
+                rr_sum += 1.0 / (rank_idx as f64 + 1.0);
+            }
+        }
+        (top1, top3, rr_sum / probes.len().max(1) as f64)
+    };
+    let (h1, h3, hmrr) = score_arm(&hash_rt);
+    let (t1, t3, tmrr) = score_arm(&tfidf_rt);
+    println!("PARAPHRASE / BOILERPLATE-DILUTED VECTOR RETRIEVAL (N-23 control: zero NOISE tokens)");
+    println!(
+        "  documents: {}  nodes: {}  probes: {}  tfidf_refit_nodes: {refit_count}",
+        docs.len(),
+        tfidf_rt.graph.len(),
+        probes.len()
+    );
+    println!(
+        "  hashing : top1={h1}/{}  top3={h3}/{}  MRR={hmrr:.3}",
+        probes.len(),
+        probes.len()
+    );
+    println!(
+        "  tf-idf  : top1={t1}/{}  top3={t3}/{}  MRR={tmrr:.3}",
+        probes.len(),
+        probes.len()
+    );
+    // Also measure raw document vector retrieval directly with HashingEmbedder vs TfidfEmbedder
+    // so prose-only corpora without structured key:value facts are scored honestly too.
+    let raw_texts: Vec<String> = docs.iter().map(|(_, b)| format!("{common} {b}")).collect();
+    let hash_emb = crate::embed::HashingEmbedder::default();
+    let tfidf_emb = crate::embed::TfidfEmbedder::fit(&raw_texts, crate::embed::DIM);
+    let score_embedder = |emb: &dyn crate::embed::Embedder| -> (usize, usize, f64) {
+        let doc_vecs: Vec<Vec<f32>> = raw_texts.iter().map(|t| emb.embed(t)).collect();
+        let (mut top1, mut top3, mut rr_sum) = (0usize, 0usize, 0.0f64);
+        for &(target, query) in probes {
+            let qv = emb.embed(query);
+            let mut scored: Vec<(usize, f32)> = doc_vecs
+                .iter()
+                .enumerate()
+                .map(|(i, dv)| (i, crate::embed::cosine(&qv, dv)))
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            if let Some(pos) = scored
+                .iter()
+                .position(|(i, _)| docs[*i].0 == target)
+            {
+                if pos == 0 {
+                    top1 += 1;
+                }
+                if pos < 3 {
+                    top3 += 1;
+                }
+                rr_sum += 1.0 / (pos as f64 + 1.0);
+            }
+        }
+        (top1, top3, rr_sum / probes.len().max(1) as f64)
+    };
+    let (dh1, dh3, dhmrr) = score_embedder(&hash_emb);
+    let (dt1, dt3, dtmrr) = score_embedder(&tfidf_emb);
+    println!(
+        "  doc-level hashing : top1={dh1}/{}  top3={dh3}/{}  MRR={dhmrr:.3}",
+        probes.len(),
+        probes.len()
+    );
+    println!(
+        "  doc-level tf-idf  : top1={dt1}/{}  top3={dt3}/{}  MRR={dtmrr:.3}",
+        probes.len(),
+        probes.len()
+    );
+    Ok(ParaphraseMetrics {
+        cases: probes.len(),
+        hashing_top1: dh1,
+        hashing_top3: dh3,
+        hashing_mrr: dhmrr,
+        tfidf_top1: dt1,
+        tfidf_top3: dt3,
+        tfidf_mrr: dtmrr,
+    })
+}

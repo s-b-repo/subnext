@@ -253,6 +253,13 @@ impl Dcr {
         self.planner.budget = budget;
     }
 
+    /// Fit an IDF table across all indexed node texts, re-embed the node
+    /// vector channel in that space, and activate it for subsequent queries
+    /// and ingestions. Returns the number of node vectors refit.
+    pub fn refit_tfidf(&mut self) -> usize {
+        self.index.refit_node_tfidf()
+    }
+
     // -- ingestion ---------------------------------------------------------
     pub fn ingest(&mut self, text: &str, doc_id: Option<&str>) -> Result<IndexResult, DcrError> {
         self.ingest_with_source(text, doc_id, None)

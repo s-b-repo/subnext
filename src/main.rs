@@ -20,8 +20,9 @@ use std::process::ExitCode;
 use dcr::bench::{
     run_ablation, run_baselines, run_baselines_paired, run_benchmark, run_cache_instrument,
     run_cache_layout, run_channels, run_consolidation, run_coverage, run_decay, run_fusion,
-    run_multi_hop, run_mutation_probe, run_poison, run_reactivation, run_rebuild, run_recall,
-    run_scaling, run_scaling_diverse, run_stages, run_subject_control, run_sweep, run_tamper,
+    run_multi_hop, run_mutation_probe, run_paraphrase_retrieval, run_poison, run_reactivation,
+    run_rebuild, run_recall, run_scaling, run_scaling_diverse, run_stages, run_subject_control,
+    run_sweep, run_tamper,
 };
 use dcr::context_store::ContextStore;
 use dcr::demo::run_demo;
@@ -1026,6 +1027,8 @@ fn run() -> Result<(), String> {
                 run_mutation_probe(args.turns, args.budget).map_err(to_err)?;
             } else if has("--channels") {
                 run_channels(args.turns, args.budget).map_err(to_err)?;
+            } else if has("--paraphrase") {
+                run_paraphrase_retrieval(args.budget).map_err(to_err)?;
             } else if has("--stages") {
                 run_stages(&[100, 300, 1000, 3000], args.budget).map_err(to_err)?;
             } else if has("--ablate") {

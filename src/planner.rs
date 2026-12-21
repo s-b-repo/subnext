@@ -755,6 +755,8 @@ impl RelevancePlanner {
 
         let query_vec = if learned {
             Vec::new()
+        } else if ctx.index.has_tfidf() {
+            ctx.index.query_vector(query)
         } else {
             ctx.ladder.query_vector(query)
         };
