@@ -1458,50 +1458,93 @@ impl Dcr {
         let store = ContextStore::open(dir).map_err(context_err)?;
         let mut runtime = Dcr::new(budget);
 
-        let mut documents: Vec<Document> = Vec::new();
-        let mut spans: Vec<Span> = Vec::new();
-        let mut nodes: Vec<Json> = Vec::new();
-        let mut edges: Vec<(String, String, EdgeType)> = Vec::new();
+        let mut documents: HashMap<String, (u64, Document)> = HashMap::new();
+        let mut spans: HashMap<String, (u64, Span)> = HashMap::new();
+        let mut nodes: HashMap<String, (u64, String, Json)> = HashMap::new();
+        let mut edges: HashMap<(String, String, &'static str), EdgeType> = HashMap::new();
         let mut usage: Vec<(String, Json)> = Vec::new();
+        let mut usage_gen: Option<(u64, String)> = None;
 
+        // A content-addressed store retains prior immutable generations of any
+        // updated logical object (e.g. a node transitioning fresh -> superseded).
+        // Restore only the latest generation per logical_id so old live copies
+        // never resurrect alongside their superseded replacements.
         let ids: Vec<String> = store.object_ids().cloned().collect();
         for id in ids {
             let (record, _admitted) = store.admit(&id, None).map_err(context_err)?;
             let body = &record.body;
             match record.kind {
-                ObjectKind::Document => documents.push(Document {
-                    id: record.logical_id.clone(),
-                    text: body
-                        .get("text")
-                        .and_then(Json::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    ts: body.get("ts").and_then(Json::as_u64).unwrap_or(0),
-                    source: body
-                        .get("source")
-                        .and_then(Json::as_str)
-                        .map(str::to_string),
-                }),
-                ObjectKind::Span => spans.push(Span {
-                    id: record.logical_id.clone(),
-                    doc_id: body
-                        .get("doc_id")
-                        .and_then(Json::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    start: body.get("start").and_then(Json::as_usize).unwrap_or(0),
-                    end: body.get("end").and_then(Json::as_usize).unwrap_or(0),
-                    seq: body.get("seq").and_then(Json::as_usize).unwrap_or(0),
-                    ts: body.get("ts").and_then(Json::as_u64).unwrap_or(0),
-                }),
-                ObjectKind::Node => nodes.push(body.clone()),
+                ObjectKind::Document => {
+                    let entry = (
+                        record.generation,
+                        Document {
+                            id: record.logical_id.clone(),
+                            text: body
+                                .get("text")
+                                .and_then(Json::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            ts: body.get("ts").and_then(Json::as_u64).unwrap_or(0),
+                            source: body
+                                .get("source")
+                                .and_then(Json::as_str)
+                                .map(str::to_string),
+                        },
+                    );
+                    let replace = documents
+                        .get(&record.logical_id)
+                        .is_none_or(|(g, _)| record.generation >= *g);
+                    if replace {
+                        documents.insert(record.logical_id.clone(), entry);
+                    }
+                }
+                ObjectKind::Span => {
+                    let entry = (
+                        record.generation,
+                        Span {
+                            id: record.logical_id.clone(),
+                            doc_id: body
+                                .get("doc_id")
+                                .and_then(Json::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            start: body.get("start").and_then(Json::as_usize).unwrap_or(0),
+                            end: body.get("end").and_then(Json::as_usize).unwrap_or(0),
+                            seq: body.get("seq").and_then(Json::as_usize).unwrap_or(0),
+                            ts: body.get("ts").and_then(Json::as_u64).unwrap_or(0),
+                        },
+                    );
+                    let replace = spans
+                        .get(&record.logical_id)
+                        .is_none_or(|(g, _)| record.generation >= *g);
+                    if replace {
+                        spans.insert(record.logical_id.clone(), entry);
+                    }
+                }
+                ObjectKind::Node => {
+                    let replace = nodes
+                        .get(&record.logical_id)
+                        .is_none_or(|(g, prev_id, _)| {
+                            (record.generation, id.as_str()) >= (*g, prev_id.as_str())
+                        });
+                    if replace {
+                        nodes.insert(
+                            record.logical_id.clone(),
+                            (record.generation, id.clone(), body.clone()),
+                        );
+                    }
+                }
                 ObjectKind::Usage => {
                     // Later generations win: usage is a running total, and the
                     // newest object is the current one.
                     if let Json::Obj(pairs) = body {
-                        if record.generation
-                            >= usage.first().map(|_| record.generation).unwrap_or(0)
-                        {
+                        let replace = usage_gen
+                            .as_ref()
+                            .is_none_or(|(g, prev_id)| {
+                                (record.generation, id.as_str()) >= (*g, prev_id.as_str())
+                            });
+                        if replace {
+                            usage_gen = Some((record.generation, id.clone()));
                             usage = pairs.clone();
                         }
                     }
@@ -1514,7 +1557,7 @@ impl Dcr {
                             .and_then(Json::as_str)
                             .and_then(EdgeType::parse),
                     ) {
-                        edges.push((src.to_string(), dst.to_string(), kind));
+                        edges.insert((src.to_string(), dst.to_string(), kind.as_str()), kind);
                     }
                 }
             }
@@ -1522,6 +1565,13 @@ impl Dcr {
 
         // Insertion order is load-bearing for spans (seq) and for the graph's
         // own indices, so restore in the order the runtime wrote them.
+        let mut documents: Vec<Document> = documents.into_values().map(|(_, d)| d).collect();
+        let mut spans: Vec<Span> = spans.into_values().map(|(_, s)| s).collect();
+        let mut nodes: Vec<Json> = nodes.into_values().map(|(_, _, n)| n).collect();
+        let edges: Vec<(String, String, EdgeType)> = edges
+            .into_iter()
+            .map(|((src, dst, _), kind)| (src, dst, kind))
+            .collect();
         documents.sort_by(|a, b| a.ts.cmp(&b.ts).then(a.id.cmp(&b.id)));
         spans.sort_by_key(|s| s.seq);
         let clock = spans.iter().map(|s| s.ts).max().unwrap_or(0);
