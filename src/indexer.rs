@@ -109,6 +109,13 @@ const NOISE_KEYS: &[&str] = &[
     "summary",
     "recap",
     "tldr",
+    // Dialogue speaker labels must never become mutable fact keys; otherwise
+    // turn N's `user:`/`assistant:` supersedes turn 1 and drops its evidence.
+    "user",
+    "assistant",
+    "system",
+    "human",
+    "ai",
 ];
 
 const CORRECTION_MARKERS: &[&str] = &[
