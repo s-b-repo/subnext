@@ -22,81 +22,15 @@
 //!
 //! It is read-only: it builds nothing, persists nothing, and changes no node.
 //! It embeds with an **IDF weighting computed from the store's own node texts**
-//! ([`idf_embed`]), so a bridge reflects shared *distinctive* vocabulary rather
-//! than shared stopwords. That weighting is local to discovery on purpose: the
-//! retrieval and certificate paths keep the bundled embedder unchanged.
+//! ([`crate::embed::tfidf_embed`]), so a bridge reflects shared *distinctive*
+//! vocabulary rather than shared stopwords. That weighting is local to
+//! discovery on purpose: the retrieval and certificate paths keep the bundled
+//! embedder unchanged.
 
-use std::collections::{HashMap, HashSet};
-
-use crate::embed::{DIM, cosine};
+use crate::embed::{cosine, idf_table, tfidf_embed, DIM};
 use crate::graph::MemoryGraph;
 use crate::nodes::Node;
 use crate::spans::RawStore;
-use crate::text::content_tokens;
-
-/// FNV-1a of a token into `[0, dim)` — the same hash the bundled embedder uses,
-/// replicated here so this module stays self-contained.
-fn hash_bin(token: &str, dim: usize) -> usize {
-    let mut hash: u32 = 2_166_136_261;
-    for byte in token.as_bytes() {
-        hash ^= *byte as u32;
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    (hash as usize) % dim
-}
-
-/// Inverse document frequency over the store's own node texts. A token in every
-/// node carries no signal (idf → ~1 after the +1 floor); a rare, distinctive one
-/// dominates. Computed once per `discover` call; never persisted.
-fn idf_table(texts: &[String]) -> HashMap<String, f32> {
-    let n = texts.len().max(1) as f32;
-    let mut df: HashMap<String, usize> = HashMap::new();
-    for text in texts {
-        let mut seen: HashSet<String> = HashSet::new();
-        for token in content_tokens(text) {
-            if seen.insert(token.clone()) {
-                *df.entry(token).or_insert(0) += 1;
-            }
-        }
-    }
-    df.into_iter()
-        .map(|(token, d)| (token, ((1.0 + n) / (1.0 + d as f32)).ln() + 1.0))
-        .collect()
-}
-
-/// IDF-weighted word + char-trigram hashing embedding, L2-normalised. Same shape
-/// as [`crate::embed::hashing_embed`] but each token's weight is scaled by its
-/// IDF, so bridges reflect shared *distinctive* vocabulary rather than shared
-/// stopwords. Unknown tokens (absent from the table) default to weight 1.0.
-fn idf_embed(text: &str, idf: &HashMap<String, f32>) -> Vec<f32> {
-    let mut vec = vec![0.0f32; DIM];
-    let tokens = content_tokens(text);
-    if tokens.is_empty() {
-        return vec;
-    }
-    let mut counts: HashMap<&str, u32> = HashMap::new();
-    for token in &tokens {
-        *counts.entry(token.as_str()).or_insert(0) += 1;
-    }
-    for (token, count) in counts {
-        let weight = (1.0 + (count as f32).ln()) * idf.get(token).copied().unwrap_or(1.0);
-        vec[hash_bin(token, DIM)] += weight;
-        let chars: Vec<char> = token.chars().collect();
-        if chars.len() >= 3 {
-            for window in chars.windows(3) {
-                let trigram: String = window.iter().collect();
-                vec[hash_bin(&trigram, DIM)] += 0.35 * weight;
-            }
-        }
-    }
-    let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        for v in &mut vec {
-            *v /= norm;
-        }
-    }
-    vec
-}
 
 /// Tunables for [`run`].
 #[derive(Debug, Clone, Copy)]
@@ -188,7 +122,7 @@ pub fn run(graph: &MemoryGraph, raw: &RawStore, opts: &DiscoverOpts) -> String {
                 .unwrap_or("");
             Cand {
                 node: n,
-                vec: idf_embed(&n.value, &idf),
+                vec: tfidf_embed(&n.value, DIM, &idf),
                 source,
             }
         })

@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::embed::{DIM, cosine, hashing_embed};
+use crate::embed::{cosine, hashing_embed, idf_table, tfidf_embed, DIM};
 use crate::text::content_tokens;
 
 type ChannelResults = (Vec<(usize, f32)>, Vec<(usize, f32)>);
@@ -243,6 +243,12 @@ impl Lsh {
 #[derive(Debug)]
 pub struct VectorIndex {
     vectors: HashMap<usize, Vec<f32>>,
+    /// Texts retained for ids added via `add_text`, so `refit_tfidf` can
+    /// re-embed them under a corpus-fitted IDF table. Ids added as raw vectors
+    /// have no text here and are left untouched by a refit.
+    /// (The combined `Index::add_node` path supplies its own vectors and does
+    /// not retain texts here.)
+    texts: HashMap<usize, String>,
     lsh: Lsh,
     /// Score every vector instead of pruning. Kept switchable so the two paths
     /// can be compared on the same corpus rather than argued about.
@@ -256,6 +262,7 @@ impl Default for VectorIndex {
     fn default() -> Self {
         Self {
             vectors: HashMap::new(),
+            texts: HashMap::new(),
             lsh: Lsh::new(DIM),
             exact: true,
             min_for_ann: 256,
@@ -270,10 +277,40 @@ impl VectorIndex {
     }
 
     pub fn add_text(&mut self, id: usize, text: &str) {
+        self.texts.insert(id, text.to_string());
         self.add(id, hashing_embed(text, DIM));
     }
 
+    /// Re-embed every id added via `add_text` under an IDF
+    /// table fitted on those texts, so distinctive tokens outweigh corpus-common
+    /// ones in the vector channel. Queries must then be embedded with the same
+    /// table (`tfidf_embed`); mixing tables compares unlike vectors. Raw-vector
+    /// ids are untouched. Returns how many vectors were refit.
+    pub fn refit_tfidf(&mut self) -> usize {
+        if self.texts.is_empty() {
+            return 0;
+        }
+        let texts: Vec<String> = self.texts.values().cloned().collect();
+        let idf = idf_table(&texts);
+        let ids: Vec<usize> = self.texts.keys().copied().collect();
+        let mut refit = 0;
+        for id in ids {
+            let Some(text) = self.texts.get(&id).cloned() else {
+                continue;
+            };
+            let vector = tfidf_embed(&text, DIM, &idf);
+            if let Some(old) = self.vectors.remove(&id) {
+                self.lsh.remove(id, &old);
+            }
+            self.lsh.insert(id, &vector);
+            self.vectors.insert(id, vector);
+            refit += 1;
+        }
+        refit
+    }
+
     pub fn remove(&mut self, id: usize) {
+        self.texts.remove(&id);
         if let Some(v) = self.vectors.remove(&id) {
             self.lsh.remove(id, &v);
         }

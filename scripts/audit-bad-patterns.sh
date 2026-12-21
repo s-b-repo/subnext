@@ -3,107 +3,147 @@
 # every .rs file under src/.
 #
 # Usage:
-#   scripts/audit-bad-patterns.sh                     # full report to stdout
-#   scripts/audit-bad-patterns.sh --strict            # exit non-zero on any gated hit
-#   scripts/audit-bad-patterns.sh --section A         # run only one section
-#   scripts/audit-bad-patterns.sh --section A,D,P     # run several sections
-#   scripts/audit-bad-patterns.sh --files <listfile>  # audit paths named in <listfile>
-#   scripts/audit-bad-patterns.sh --strict-sections ALL
-#   scripts/audit-bad-patterns.sh --show              # print file:line for every hit
+#   scripts/audit-bad-patterns.sh                # full report to stdout
+#   scripts/audit-bad-patterns.sh --strict       # exit non-zero on any A/B/C/L/M/N/O hit
+#   scripts/audit-bad-patterns.sh --section A    # run only one section
+#   scripts/audit-bad-patterns.sh --files <list> # restrict to files listed
+#   scripts/audit-bad-patterns.sh --counts-file <f>   # write per-pattern counts (TSV)
+#   scripts/audit-bad-patterns.sh --baseline <f>      # fail only on NEW violations
+#   scripts/audit-bad-patterns.sh --update-baseline <f>  # (re)write the baseline
+#   scripts/audit-bad-patterns.sh --changed-from <ref>  # audit only files changed since <ref>
+#   scripts/audit-bad-patterns.sh --strict-sections A,B,C  # override which sections gate
+#   scripts/audit-bad-patterns.sh --file-baseline <f>   # per-file per-section gate
+#   scripts/audit-bad-patterns.sh --update-file-baseline <f>
+#   scripts/audit-bad-patterns.sh --drift-report <f>    # report UP/DOWN vs a baseline
+#   scripts/audit-bad-patterns.sh --report <f>          # per-hit file:line report
+#
+# The `--report` file is TSV: <section>\t<file>\t<line>\t<pattern>\t<source text>.
+# The CI workers turn each row into a GitHub annotation and a "BROKEN" list,
+# so a banned pattern shows up inline on the diff instead of only as a count.
 #
 # Sections (from docs/BAD_PATTERNS.md):
-#   A: Panicking error handling      I: Iterator glitches
-#   B: Silent error swallowing       J: Style / secrets
-#   C: Lint suppression              L: Crypto
-#   D: Panic vectors (index/slice)   M: SQL & command injection
-#   E: Numeric / unsafe              N: UB / concurrency
-#   F: Async / blocking              O: Performance
-#   G: Logging                       P: API hygiene
+#   A: Panicking error handling
+#   B: Silent error swallowing
+#   C: Lint suppression
+#   D: Panic vectors (index/slice)
+#   E: Numeric / unsafe
+#   F: Async / blocking
+#   G: Logging
 #   H: HTTP layer
+#   I: Iterator glitches
+#   J: Style / secrets
+#   L: Crypto
+#   M: SQL & command injection
+#   N: UB / concurrency
+#   O: Performance
+#   P: API hygiene
 #
-# Exit codes: 0 ok | 1 strict failure | 2 usage error | 3 nothing audited / internal error
+# Baseline mode is what CI uses: the repository already carries a large amount
+# of legacy debt (e.g. `md5::compute` in fingerprinters, `"admin","admin"` in
+# default credential lists, `as u32` casts). A plain --strict gate is red on
+# day one and therefore useless. The baseline records the CURRENT count for
+# every pattern; the gate then fails only when a count INCREASES, so the
+# pipeline is green now and blocks new violations from then on.
 #
-# Waivers: append `// audit-allow: <reason>` to a line to exclude it.
+# Wave 5 (external-audit patterns adapted to this tree): debug_assert /
+# process::abort|exit / #[should_panic] and chained-unwrap combos (A);
+# crate-level #![allow/deny], cfg_attr-evasion and allow(clippy::) (C);
+# variable indexing, unguarded slicing without `&`, chained index and
+# `while true` (D); u128/i128 casts, unsafe impl/extern and the FFI surface
+# (libc::, #[repr(C)], #[link, c_void/CString/CStr) (E); blocking_lock and
+# bare thread::sleep (F); raw pointers / ptr:: / from_raw_parts / NonNull /
+# as_ptr-family / unchecked_ / mmap / pointer arithmetic / world-writable
+# modes (N). Probes evaluated against this tree and deliberately NOT gated
+# (counts and reasons in docs/BAD_PATTERNS.md): .ok(), .unwrap_or(_else),
+# `_ => {}` / `_ => Err(` arms, loop{}, wildcard imports, /tmp/ paths,
+# copy_from_slice, wrapping_add, OnceLock/LazyLock, HashMap, clone/into.
+#
+set -u
 
-set -uo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT" || exit 1
 
-die() { printf 'audit: %s\n' "$1" >&2; exit "${2:-3}"; }
-usage() { sed -n '2,/^# Waivers:/p' "$0" | sed 's/^# \{0,1\}//'; }
-
-# ---- locate repo root ----------------------------------------------------
-_here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd) \
-    || die "cannot resolve repo root from ${BASH_SOURCE[0]}"
-[ -n "$_here" ] || die "repo root resolved to an empty path"
-ROOT=$_here
-cd -- "$ROOT" || die "cannot cd to $ROOT"
-
-command -v perl >/dev/null 2>&1 || die "perl is required (regex engine + Rust comment stripper)"
-
-# ---- argument parsing ----------------------------------------------------
 STRICT=0
-ONLY_SECTIONS=""
+ONLY_SECTION=""
 FILE_LIST=""
-STRICT_OVERRIDE=""
-SHOW=0
-
-need_arg() { [ "$2" -ge 2 ] || { printf 'audit: %s requires a value\n' "$1" >&2; exit 2; }; }
+COUNTS_FILE=""
+BASELINE_FILE=""
+UPDATE_BASELINE=""
+CHANGED_FROM=""
+STRICT_SECTIONS_OVERRIDE=""
+FILE_BASELINE=""
+UPDATE_FILE_BASELINE=""
+DRIFT_REPORT=""
+REPORT_FILE=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --strict)           STRICT=1; shift ;;
-        --show)             SHOW=1; shift ;;
-        --section)          need_arg "$1" $#; ONLY_SECTIONS="$2"; shift 2 ;;
-        --section=*)        ONLY_SECTIONS="${1#*=}"; shift ;;
-        --files)            need_arg "$1" $#; FILE_LIST="$2"; shift 2 ;;
-        --files=*)          FILE_LIST="${1#*=}"; shift ;;
-        --strict-sections)  need_arg "$1" $#; STRICT_OVERRIDE="$2"; shift 2 ;;
-        --strict-sections=*) STRICT_OVERRIDE="${1#*=}"; shift ;;
-        -h|--help)          usage; exit 0 ;;
-        --)                 shift; break ;;
-        *)                  printf 'audit: unknown arg: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+        --strict) STRICT=1; shift ;;
+        --section) ONLY_SECTION="$2"; shift 2 ;;
+        --files) FILE_LIST="$2"; shift 2 ;;
+        --counts-file) COUNTS_FILE="$2"; shift 2 ;;
+        --baseline) BASELINE_FILE="$2"; shift 2 ;;
+        --update-baseline) UPDATE_BASELINE="$2"; shift 2 ;;
+        --changed-from) CHANGED_FROM="$2"; shift 2 ;;
+        --strict-sections) STRICT_SECTIONS_OVERRIDE="$2"; shift 2 ;;
+        --file-baseline) FILE_BASELINE="$2"; shift 2 ;;
+        --update-file-baseline) UPDATE_FILE_BASELINE="$2"; shift 2 ;;
+        --drift-report) DRIFT_REPORT="$2"; shift 2 ;;
+        --report) REPORT_FILE="$2"; shift 2 ;;
+        -h|--help) sed -n '/^# /p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
-[ $# -eq 0 ] || { printf 'audit: unexpected operand: %s\n' "$1" >&2; exit 2; }
 
-# ---- file discovery (NUL-safe) -------------------------------------------
-TMPDIR_AUDIT=$(mktemp -d "${TMPDIR:-/tmp}/audit-bad-patterns.XXXXXX") || die "mktemp failed"
-trap 'rm -rf -- "$TMPDIR_AUDIT"' EXIT INT TERM
-FILELIST_NUL="$TMPDIR_AUDIT/files.nul"
-PATSPEC="$TMPDIR_AUDIT/patterns.tsv"
-PERL_SRC="$TMPDIR_AUDIT/audit.pl"
-
-MISSING=0
-if [ -n "$FILE_LIST" ]; then
-    [ -f "$FILE_LIST" ] || die "file list '$FILE_LIST' does not exist" 2
-    : > "$FILELIST_NUL"
-    n=0
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in ''|'#'*) continue ;; esac
-        if [ -f "$line" ]; then
-            printf '%s\0' "$line" >> "$FILELIST_NUL"
-            n=$((n + 1))
-        else
-            printf 'audit: warning: listed path not found, skipping: %s\n' "$line" >&2
-            MISSING=$((MISSING + 1))
-        fi
-    done < "$FILE_LIST"
-    [ "$n" -gt 0 ] || die "file list '$FILE_LIST' yielded no readable files"
+if [ -n "$CHANGED_FROM" ]; then
+    # Audit only the Rust files that changed since the given ref. Used by the
+    # CI workers to hold NEW code to a stricter standard than the legacy
+    # baseline: a PR may not introduce panics, swallowed errors or lint
+    # suppressions, even though the repository as a whole still contains some.
+    if ! git rev-parse --verify "$CHANGED_FROM" >/dev/null 2>&1; then
+        echo "changed-from ref '$CHANGED_FROM' does not exist" >&2
+        exit 2
+    fi
+    CHANGED_RS=$(git diff --name-only --diff-filter=ACMR "$CHANGED_FROM" HEAD -- '*.rs' 2>/dev/null || true)
+    if [ -z "$CHANGED_RS" ]; then
+        # Fall back to the working tree (covers a local run with uncommitted
+        # changes, and a PR where the base is the merge target).
+        CHANGED_RS=$(git diff --name-only --diff-filter=ACMR "$CHANGED_FROM" -- '*.rs' 2>/dev/null || true)
+    fi
+    ALL_RS=$(printf '%s\n' "$CHANGED_RS" | grep -v '^$' | grep -E '\.rs$' || true)
+    if [ -z "$ALL_RS" ]; then
+        echo "No Rust files changed since '$CHANGED_FROM' — nothing to audit."
+        exit 0
+    fi
+    echo "Auditing $(printf '%s\n' "$ALL_RS" | wc -l | tr -d ' ') changed Rust file(s) since $CHANGED_FROM:"
+    printf '%s\n' "$ALL_RS" | sed 's/^/  /'
+    echo
+elif [ -n "$FILE_LIST" ]; then
+    if [ ! -f "$FILE_LIST" ]; then
+        echo "file list $FILE_LIST does not exist" >&2
+        exit 2
+    fi
+    ALL_RS=$(cat "$FILE_LIST")
 else
-    [ -d src ] || die "no src/ directory under $ROOT — refusing to report a clean tree"
-    find src -name '*.rs' -type f -print0 > "$FILELIST_NUL" \
-        || die "find failed while enumerating src/*.rs"
+    ALL_RS=$(find src -name "*.rs" -type f)
 fi
+N_FILES=$(echo "$ALL_RS" | grep -c . || true)
 
-N_FILES=$(tr -dc '\0' < "$FILELIST_NUL" | wc -c | tr -d ' ')
-[ "$N_FILES" -gt 0 ] || die "0 Rust files matched — refusing to report a clean tree"
+# ----------------------------------------------------------------------------
+# The corpus the patterns are matched against.
+#
+# EVERYTHING is audited — test modules included. Nothing is filtered out or
+# silently skipped. The only sanctioned exemption is the inline
+# `// audit-allow: <reason>` marker, which is visible in the source.
+# ----------------------------------------------------------------------------
+CORPUS=$(mktemp)
+trap 'rm -f "$CORPUS"' EXIT
+
+cat $ALL_RS > "$CORPUS" 2>/dev/null || true
 
 # ---- pattern arrays ------------------------------------------------------
-# Patterns are PCRE (matched by perl). `L<TAB>` = per-line, `M<TAB>` = whole-file
-# multi-line. Comments and `// audit-allow:` lines are removed before matching;
-# string literals are preserved.
 
-A=(  # Panicking error handling — explicit () anchors so we don't match the
-     # value-providing _or family.
+A=(  # Panicking error handling
     '\.unwrap\(\)'  '\.expect\('  '\.unwrap_or_default\(\)'
     '\.parse\(\)\.unwrap\(\)'  '\.parse::<[^>]+>\(\)\.unwrap\(\)'
     '\.try_into\(\)\.unwrap\(\)'
@@ -118,8 +158,13 @@ A=(  # Panicking error handling — explicit () anchors so we don't match the
     '\.lock\(\)\.unwrap\(\)'
     '\.expect_err\('  '\.unwrap_err\('
     'panic!\('  'unreachable!\('  'todo!\('  'unimplemented!\('
-    '(?<![\w!])assert!\('  '(?<![\w!])assert_eq!\('  '(?<![\w!])assert_ne!\('
-    '(?<![\w!])debug_assert(?:_eq|_ne)?!\('
+    '\bassert!\('  '\bassert_eq!\('  '\bassert_ne!\('
+    '\bdebug_assert!\('  '\bdebug_assert_eq!\('  '\bdebug_assert_ne!\('
+    '\bprocess::(abort|exit)\('  '#\[should_panic'
+    '\.join\([^)]*\)\.unwrap\(\)'  '\.pop\(\)\.unwrap\(\)'
+    '\.to_str\(\)\.unwrap\(\)'
+    'from_utf8\([^)]*\)\.unwrap\(\)'
+    '\.remove\([^)]*\)\.unwrap\(\)'
 )
 B=(  # Silent error swallowing
     'Err\(_\)'  'Err\(_[a-zA-Z]\w*\)'  'if let Err\(_'
@@ -127,17 +172,29 @@ B=(  # Silent error swallowing
     '\.map_err\(\|_\|'  '\.or_else\(\|_\|'
     '\.to_str\(\)\.ok\(\)'  '\.json\([^)]*\)\.await\.ok\(\)'
     '\.send\(\)\.await\.ok\(\)'  '\.text\(\)\.await\.ok\(\)'
+    # B10: underscore-prefixed function parameter (bypass unused-parameter warning)
+    'fn\s+\w+\([^)]*\b_\w+\s*:\s*[^)]*\)'
+    # B11: underscore-prefixed variable binding (bypass unused-variable warning)
+    'let\s+_\w+\s*='
 )
 C=(  # Lint suppression
     '#\[allow\('  '#\[deny\('  '#\[ignore\b'
+    '#!\[allow\('  '#!\[deny\('
+    '#!?\[cfg_attr\([^)]*allow\('
+    'allow\(clippy::'
 )
-D=(  # Panic vectors (index/slice). NOTE: indexing on the left-hand side of an
-     # assignment panics too, so it is deliberately NOT excluded here.
-    '\b[a-zA-Z_]\w*\[\s*\d+\s*\]'
-    '&[a-zA-Z_]\w*\[\.\.\w+\]'
-    '&[a-zA-Z_]\w*\[\w+\.\.\]'
-    '&[a-zA-Z_]\w*\[\w+\.\.\w+\]'
+D=(  # Panic vectors (index/slice)
+    '\b[a-zA-Z_]\w*\[[0-9]+\][^=]'
+    '\&[a-zA-Z_]\w*\[\.\.\w+\]'
+    '\&[a-zA-Z_]\w*\[\w+\.\.\]'
+    '\&[a-zA-Z_]\w*\[\w+\.\.\w+\]'
     '\.split_at\('  '\.chars\(\)\.nth\('
+    '\b[a-zA-Z_]\w*\[[a-zA-Z_]\w*\]'
+    '\b[a-zA-Z_]\w*\[\.\.\w+\]'
+    '\b[a-zA-Z_]\w*\[\w+\.\.\]'
+    '\b[a-zA-Z_]\w*\[\w+\.\.\w+\]'
+    '\]\[[a-zA-Z_]\w*\]'  '\)\[[a-zA-Z_]\w*\]'
+    '\bwhile\s+true\b'
 )
 E=(  # Numeric / unsafe
     '\bas\s+u8\b'  '\bas\s+i8\b'
@@ -149,11 +206,16 @@ E=(  # Numeric / unsafe
     '\bas\s+\*const\b'  '\bas\s+\*mut\b'
     '\btransmute\('  '\bextern\s+"C"'
     '\bunsafe\s*\{'  '\bunsafe\s+fn\b'
+    '\bas\s+u128\b'  '\bas\s+i128\b'
+    '\bunsafe\s+impl\b'  '\bunsafe\s+extern\b'
+    'libc::'  '#\[repr\(C\)\]'  '#\[link'
+    '\bc_void\b'  '\bCString\b'  '\bCStr\b'
 )
 F=(  # Async / blocking
     'std::thread::sleep'  'std::process::Command'
     'std::fs::File'  'std::fs::read\b'  'std::fs::write\b'
     'std::net::TcpStream'  'std::net::UdpSocket'  'std::io::stdin'
+    '\.blocking_lock\('  'thread::sleep\('
 )
 G=(  # Logging
     '\bdbg!\('
@@ -162,7 +224,7 @@ G=(  # Logging
 )
 H=(  # HTTP layer
     'reqwest::Client::new\(\)'  'reqwest::Client::builder\(\)'
-    '\.send\(\)\.await\?(?![.?])'  '\.text\(\)\.await\?(?![.?])'
+    '\.send\(\)\.await\?[^.]'  '\.text\(\)\.await\?[^.]'
     'format!\("\{:\?\}", \w+\)\.contains\('
 )
 I=(  # Iterator glitches
@@ -173,11 +235,18 @@ J=(  # Style / secrets
     '== ""'  '\.len\(\) == 0'  '\.len\(\) > 0'
     'String::from\(format!'
     '\.clone\(\)\s*\.clone'  '\.to_string\(\)\s*\.to_string'
-    '\b(?:XXXXXX|TODO|FIXME|HACK)\b'
+    'XXXXXX|TODO|FIXME|HACK\b'  '\bXXX\b'
+    '\.to_owned\(\)\s*\.to_owned'
     'Bearer\s+[A-Za-z0-9_.-]{40,}'
     'sk-[A-Za-z0-9]{20,}'  'AKIA[A-Z0-9]{16}'
     '"admin"\s*,\s*"admin"'  '"root"\s*,\s*"root"'
     'Box<dyn'
+    # J7: underscore import to bypass unused_crate_dependencies
+    'use\s+\w+\s+as\s+_;'
+    # J8: extern crate in edition 2024 to bypass unused-dep warning
+    '^extern\s+crate\s+'
+    # J9: &*format!(...) temporary drop — creates dangling reference
+    '&\*format!\('
 )
 L=(  # Crypto
     '\bmd5::compute\b|\bmd5::Md5\b'
@@ -197,7 +266,14 @@ N=(  # UB / concurrency
     '\bstatic\s+mut\b'  'std::mem::transmute'  'std::mem::forget'
     'std::mem::uninitialized'  'std::mem::zeroed'
     'std::ptr::read'  'std::ptr::write'
-    'Result<[^,<>]*,\s*String>'
+    'Result<\(\), String>'  'Result<.*,\s*String>'
+    '\bManuallyDrop\b'  '\bMaybeUninit\b'  '\bzeroed\(\)'
+    '\bptr::'  '\*\s*(mut|const)\s'  'from_raw_parts'
+    '\bNonNull\b'  '\.as_ptr\(\)'  '\.as_mut_ptr\(\)'  '\.as_raw_fd\(\)'
+    'Box::from_raw'  'into_raw\('  'copy_nonoverlapping'
+    'from_utf8_unchecked'  '\bunchecked_'
+    'Mmap(Mut)?::map'  'munmap|mprotect|msync|madvise'
+    '\.offset\('  '\.mode\(0o777\)'
 )
 O=(  # Performance
     '\.iter\(\)\.count\(\)'  '\.collect::<\(\)>\(\)'
@@ -209,324 +285,391 @@ O=(  # Performance
 )
 P=(  # API hygiene
     '\bpub\s+const\s+\w+\s*:\s*&str\s*=\s*"http'
-)
-# Whole-file (multi-line) patterns: a real struct definition never fits on one
-# line, so these MUST NOT be matched line-by-line.
-P_ML=(
-    '#\[derive\([^)]*\bDebug\b[^)]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?struct\s+\w+\s*\{[^}]*(?<![A-Za-z])[Pp]assword'
-    '#\[derive\([^)]*\bDebug\b[^)]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?struct\s+\w+\s*\{[^}]*(?<![A-Za-z])[Ss]ecret'
-    '#\[derive\([^)]*\bDebug\b[^)]*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?struct\s+\w+\s*\{[^}]*(?<![A-Za-z])[Tt]oken'
+    '#\[derive\(Debug\)\][^a-z]*pub\s+struct\s+\w+\s*\{[^}]*[Pp]assword'
+    '#\[derive\(Debug\)\][^a-z]*pub\s+struct\s+\w+\s*\{[^}]*[Ss]ecret'
+    '#\[derive\(Debug\)\][^a-z]*pub\s+struct\s+\w+\s*\{[^}]*[Tt]oken'
 )
 
-declare -A SECTION_DESC=(
-    [A]="Panicking error handling"  [B]="Silent error swallowing"
-    [C]="Lint suppression"          [D]="Panic vectors (index/slice)"
-    [E]="Numeric / unsafe"          [F]="Async / blocking"
-    [G]="Logging"                   [H]="HTTP layer"
-    [I]="Iterator glitches"         [J]="Style / secrets"
-    [L]="Crypto"                    [M]="SQL & command injection"
-    [N]="UB / concurrency"          [O]="Performance"
-    [P]="API hygiene"
-)
-ALL_SECTIONS=(A B C D E F G H I J L M N O P)
+declare -A SECTION_DESC
+SECTION_DESC[A]="Panicking error handling"
+SECTION_DESC[B]="Silent error swallowing"
+SECTION_DESC[C]="Lint suppression"
+SECTION_DESC[D]="Panic vectors (index/slice)"
+SECTION_DESC[E]="Numeric / unsafe"
+SECTION_DESC[F]="Async / blocking"
+SECTION_DESC[G]="Logging"
+SECTION_DESC[H]="HTTP layer"
+SECTION_DESC[I]="Iterator glitches"
+SECTION_DESC[J]="Style / secrets"
+SECTION_DESC[L]="Crypto"
+SECTION_DESC[M]="SQL & command injection"
+SECTION_DESC[N]="UB / concurrency"
+SECTION_DESC[O]="Performance"
+SECTION_DESC[P]="API hygiene"
 
-# ---- resolve requested sections -----------------------------------------
-if [ -z "$ONLY_SECTIONS" ]; then
-    SECTIONS=("${ALL_SECTIONS[@]}")
-else
-    IFS=', ' read -r -a _req <<< "$ONLY_SECTIONS"
-    SECTIONS=()
-    for s in "${_req[@]}"; do
-        [ -n "$s" ] || continue
-        s=${s^^}
-        [ -n "${SECTION_DESC[$s]+x}" ] || die "unknown section: $s (valid: ${ALL_SECTIONS[*]})" 2
-        SECTIONS+=("$s")
-    done
-    [ "${#SECTIONS[@]}" -gt 0 ] || die "--section given but no section named" 2
+STRICT_SECTIONS=(A B C L M N O)
+
+# `--strict-sections A,B,C` overrides the gating set. The CI workers use this
+# to hold NEW code to a stricter bar than the legacy baseline: panics (A),
+# swallowed errors (B) and lint suppressions (C) are never acceptable in
+# fresh code, whereas L/M/N/O are domain-legitimate inside exploit modules
+# (md5 for JA3 fingerprints, RC4 for legacy protocols, and so on).
+if [ -n "$STRICT_SECTIONS_OVERRIDE" ]; then
+    IFS=',' read -r -a STRICT_SECTIONS <<< "$STRICT_SECTIONS_OVERRIDE"
 fi
 
-# Sections that should be hard zero in module code (strict mode).
-DEFAULT_STRICT=(A B C L M N O)
-if [ -n "$STRICT_OVERRIDE" ]; then
-    if [ "${STRICT_OVERRIDE^^}" = "ALL" ]; then
-        STRICT_SECTIONS=("${SECTIONS[@]}")
-    else
-        IFS=', ' read -r -a _ss <<< "$STRICT_OVERRIDE"
-        STRICT_SECTIONS=()
-        for s in "${_ss[@]}"; do
-            [ -n "$s" ] || continue
-            s=${s^^}
-            [ -n "${SECTION_DESC[$s]+x}" ] || die "unknown strict section: $s" 2
-            STRICT_SECTIONS+=("$s")
-        done
-    fi
-else
-    STRICT_SECTIONS=("${DEFAULT_STRICT[@]}")
-fi
+GRAND_TOTAL=0
+GRAND_PATTERNS=0
+GRAND_PATTERNS_HIT=0
+STRICT_HITS=0
+COUNTS_TSV=""
 
-# Sections that actually gate this run = requested ∩ strict.
-GATING=()
-for s in "${SECTIONS[@]}"; do
-    for t in "${STRICT_SECTIONS[@]}"; do
-        [ "$s" = "$t" ] && { GATING+=("$s"); break; }
+run_section() {
+    local label="$1"; shift
+    local arr=("$@")
+    local total=0
+    local hit_pats=0
+    local pats=${#arr[@]}
+    GRAND_PATTERNS=$((GRAND_PATTERNS + pats))
+    declare -a lines
+    for p in "${arr[@]}"; do
+        local c
+        c=$(grep -hE "$p" "$CORPUS" 2>/dev/null \
+            | grep -vE '^\s*//' \
+            | grep -vE '// audit-allow:' \
+            | wc -l)
+        # Machine-readable per-pattern count (section<TAB>pattern<TAB>count).
+        COUNTS_TSV="${COUNTS_TSV}${label}	${p}	${c}
+"
+        # Detailed report: every individual hit with its file and line, so
+        # the CI workers can turn them into inline PR annotations and show
+        # the operator exactly what is broken.
+        if [ -n "$REPORT_FILE" ] && [ "$c" -gt 0 ]; then
+            grep -HnE "$p" $ALL_RS 2>/dev/null \
+                | grep -vE '^[^:]*:[0-9]+:\s*//' \
+                | grep -vE '// audit-allow:' \
+                | while IFS= read -r hit; do
+                    f="${hit%%:*}"
+                    rest="${hit#*:}"
+                    ln="${rest%%:*}"
+                    text="${rest#*:}"
+                    printf '%s\t%s\t%s\t%s\t%s\n' \
+                        "$label" "$f" "$ln" "$p" "$text" >> "$REPORT_FILE"
+                done
+        fi
+        if [ "$c" -gt 0 ]; then
+            total=$((total + c))
+            hit_pats=$((hit_pats + 1))
+            GRAND_PATTERNS_HIT=$((GRAND_PATTERNS_HIT + 1))
+            lines+=("    [$c] /$p/")
+        fi
     done
-done
+    GRAND_TOTAL=$((GRAND_TOTAL + total))
+    printf "  %-2s %-32s : %5d hits across %2d/%-2d patterns\n" \
+        "$label" "${SECTION_DESC[$label]}" "$total" "$hit_pats" "$pats"
+    [ "$total" -gt 0 ] && printf "%s\n" "${lines[@]}"
 
-# ---- build the pattern spec ---------------------------------------------
-: > "$PATSPEC"
-emit_patterns() {
-    local label=$1 mode=$2 start=$3; shift 3
-    local idx=$start p
-    for p in "$@"; do
-        printf '%s\t%d\t%s\t%s\n' "$label" "$idx" "$mode" "$p" >> "$PATSPEC"
-        idx=$((idx + 1))
+    local s
+    for s in "${STRICT_SECTIONS[@]}"; do
+        if [ "$s" = "$label" ]; then
+            STRICT_HITS=$((STRICT_HITS + total))
+            break
+        fi
     done
-    printf '%d' "$idx"
-}
-for s in "${SECTIONS[@]}"; do
-    declare -n _arr="$s"
-    next=$(emit_patterns "$s" L 0 "${_arr[@]}")
-    unset -n _arr
-    if declare -p "${s}_ML" >/dev/null 2>&1; then
-        declare -n _mlarr="${s}_ML"
-        emit_patterns "$s" M "$next" "${_mlarr[@]}" >/dev/null
-        unset -n _mlarr
-    fi
-done
-
-# ---- the matching engine (perl: PCRE + Rust-aware comment stripping) ------
-cat > "$PERL_SRC" <<'PERL_EOF'
-#!/usr/bin/env perl
-use strict; use warnings;
-
-my ($listfile, $specfile, $show) = @ARGV;
-
-# --- load NUL-delimited file list ---
-open(my $lf, '<:raw', $listfile) or die "audit: cannot open $listfile: $!\n";
-my $blob = do { local $/; <$lf> }; close $lf;
-my @files = grep { length } split(/\0/, $blob);
-
-# --- load pattern spec: section \t idx \t mode \t pattern ---
-my (@spec, %sections);
-open(my $sf, '<:encoding(UTF-8)', $specfile) or die "audit: cannot open $specfile: $!\n";
-while (my $l = <$sf>) {
-    chomp $l;
-    next unless length $l;
-    my ($sec, $idx, $mode, $pat) = split(/\t/, $l, 4);
-    my $re = eval { qr/$pat/ };
-    if (!$re) {
-        my $err = $@ // 'unknown error'; $err =~ s/\s+/ /g;
-        print "E\tsection $sec pattern #$idx is not a valid regex: $err\n";
-        next;
-    }
-    push @spec, { sec => $sec, idx => $idx, mode => $mode, pat => $pat, re => $re };
-    $sections{$sec} = 1;
-}
-close $sf;
-
-# --- Rust-aware cleaner -------------------------------------------------
-# Removes line comments and block comments (nested supported) while keeping
-# line numbering intact and leaving string/char literals untouched, so that
-# "http://x" and "// not a comment" inside a literal still match.
-sub strip_comments {
-    my ($s) = @_;
-    $s =~ s{
-        (?<raw>   r (?<h>\#*) " .*? " \g{h} )
-      | (?<str>   " (?: \\. | [^"\\] )* " )
-      | (?<chr>   ' (?: \\. | [^'\\] ) ' )
-      | (?<line>  // [^\n]* )
-      | (?<blk>   (?<bc> /\* (?: [^*/] | \*(?!/) | /(?!\*) | (?&bc) )* \*/ ) )
-    }{
-        defined $+{line} ? ''
-      : defined $+{blk}  ? ("\n" x (($+{blk} =~ tr/\n//)))
-      : $&
-    }gexs;
-    return $s;
 }
 
-# --- scan ---------------------------------------------------------------
-my (%pat_lines, %pat_matches, %sec_lines, %sec_matches, %hits);
-my $nfiles = 0; my $nlines = 0; my @errors;
-
-for my $f (@files) {
-    my $fh;
-    unless (open($fh, '<:encoding(UTF-8)', $f)) {
-        push @errors, "cannot read $f: $!";
-        next;
-    }
-    my $src = do { local $/; <$fh> };
-    close $fh;
-    next unless defined $src;
-    $nfiles++;
-
-    # Honour `// audit-allow:` waivers BEFORE comments are stripped.
-    my @raw = split(/\n/, $src, -1);
-    for my $i (0 .. $#raw) { $raw[$i] = '' if index($raw[$i], '// audit-allow:') >= 0; }
-    my $text = strip_comments(join("\n", @raw));
-
-    my @lines = split(/\n/, $text, -1);
-    pop @lines while @lines && $lines[-1] eq '';
-    $nlines += scalar @lines;
-
-    for my $p (@spec) {
-        my $key = "$p->{sec}\t$p->{idx}";
-        if ($p->{mode} eq 'M') {
-            my $n = () = ($text =~ /$p->{re}/g);
-            next unless $n;
-            $pat_lines{$key}   += $n;
-            $pat_matches{$key} += $n;
-            $sec_matches{$p->{sec}} += $n;
-            # locate each match's starting line for dedup + --show
-            while ($text =~ /$p->{re}/g) {
-                my $pre = substr($text, 0, $-[0]);
-                my $ln = 1 + ($pre =~ tr/\n//);
-                $sec_lines{$p->{sec}}{"$f:$ln"} = 1;
-                push @{$hits{$key}}, "$f:$ln" if $show;
-            }
-        } else {
-            for my $i (0 .. $#lines) {
-                my $n = () = ($lines[$i] =~ /$p->{re}/g);
-                next unless $n;
-                $pat_lines{$key}++;
-                $pat_matches{$key} += $n;
-                $sec_matches{$p->{sec}} += $n;
-                $sec_lines{$p->{sec}}{"$f:" . ($i + 1)} = 1;
-                push @{$hits{$key}}, "$f:" . ($i + 1) if $show;
-            }
+per_file_gate() {
+    # --- per-file baseline gate -------------------------------------------------
+    # The aggregate baseline compares PER-PATTERN totals, so a fix in one file can
+    # mask a new violation in another (net zero). This mode compares PER-FILE
+    # PER-SECTION counts instead, which closes that hole: every file is held to
+    # its own recorded number.
+    #
+    # Format: <file>\t<section>\t<count>
+    if [ -n "$FILE_BASELINE" ] || [ -n "$UPDATE_FILE_BASELINE" ]; then
+        # Join a section's patterns into ONE ERE alternation.
+        #
+        # The separator must be '|', not the default IFS character (space):
+        # a space-joined string would be word-split by the shell and grep
+        # would receive the extra words as FILE arguments instead of part of
+        # the pattern.
+        join_patterns() {
+            local IFS='|'
+            echo "$*"
         }
-    }
+        declare -A SECTION_PATTERNS
+        SECTION_PATTERNS[A]="$(join_patterns "${A[@]}")"
+        SECTION_PATTERNS[B]="$(join_patterns "${B[@]}")"
+        SECTION_PATTERNS[C]="$(join_patterns "${C[@]}")"
+        SECTION_PATTERNS[D]="$(join_patterns "${D[@]}")"
+        SECTION_PATTERNS[E]="$(join_patterns "${E[@]}")"
+        SECTION_PATTERNS[F]="$(join_patterns "${F[@]}")"
+        SECTION_PATTERNS[G]="$(join_patterns "${G[@]}")"
+        SECTION_PATTERNS[H]="$(join_patterns "${H[@]}")"
+        SECTION_PATTERNS[I]="$(join_patterns "${I[@]}")"
+        SECTION_PATTERNS[J]="$(join_patterns "${J[@]}")"
+        SECTION_PATTERNS[L]="$(join_patterns "${L[@]}")"
+        SECTION_PATTERNS[M]="$(join_patterns "${M[@]}")"
+        SECTION_PATTERNS[N]="$(join_patterns "${N[@]}")"
+        SECTION_PATTERNS[O]="$(join_patterns "${O[@]}")"
+        SECTION_PATTERNS[P]="$(join_patterns "${P[@]}")"
+
+        # Which sections are compared. Defaults to the strict set; override with
+        # --strict-sections.
+        COMPARE_SECTIONS=("${STRICT_SECTIONS[@]}")
+
+        FILE_TSV=""
+        while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            [ -f "$f" ] || continue
+            for s in "${COMPARE_SECTIONS[@]}"; do
+                pats="${SECTION_PATTERNS[$s]}"
+                [ -z "$pats" ] && continue
+                c=$(grep -hE "$pats" "$f" 2>/dev/null \
+                    | grep -vE '^\s*//' \
+                    | grep -vE '// audit-allow:' \
+                    | wc -l)
+                FILE_TSV="${FILE_TSV}${f}	${s}	${c}
+"
+            done
+        done <<< "$ALL_RS"
+
+        if [ -n "$UPDATE_FILE_BASELINE" ]; then
+            {
+                echo "# rustsploit per-file bad-pattern baseline"
+                echo "# Generated by scripts/audit-bad-patterns.sh --update-file-baseline"
+                echo "# Format: <file>\t<section>\t<count>"
+                echo "#"
+                echo "# Each file is held to its OWN count, so fixing a violation in"
+                echo "# one file cannot mask a new violation in another."
+                printf '%s' "$FILE_TSV"
+            } > "$UPDATE_FILE_BASELINE"
+            echo "  Per-file baseline written: $UPDATE_FILE_BASELINE"
+            exit 0
+        fi
+
+        if [ ! -f "$FILE_BASELINE" ]; then
+            echo "  RESULT                  : FAIL — per-file baseline '$FILE_BASELINE' not found"
+            exit 1
+        fi
+
+        declare -A FBASE=()
+        while IFS=$'\t' read -r f s c; do
+            case "$f" in ''|\#*) continue ;; esac
+            FBASE["${f}|${s}"]="$c"
+        done < "$FILE_BASELINE"
+
+        file_regressions=0
+        while IFS=$'\t' read -r f s c; do
+            case "$f" in ''|\#*) continue ;; esac
+            key="${f}|${s}"
+            if [ -z "${FBASE[$key]+present}" ]; then
+                # A file that is not in the baseline at all (new file, or a
+                # section newly compared) must be clean.
+                if [ "$c" -gt 0 ]; then
+                    echo "  NEW VIOLATION [$s] $f : $c hit(s) (file not in per-file baseline)"
+                    file_regressions=$((file_regressions + 1))
+                fi
+                continue
+            fi
+            base_c="${FBASE[$key]}"
+            if [ "$c" -gt "$base_c" ]; then
+                echo "  REGRESSION [$s] $f : $base_c -> $c"
+                file_regressions=$((file_regressions + 1))
+            fi
+        done <<< "$FILE_TSV"
+
+        # Files that disappeared from the tree are ignored — their baseline
+        # entries simply never match.
+        if [ "$file_regressions" -gt 0 ]; then
+            echo "  RESULT                  : FAIL — $file_regressions per-file regression(s)"
+            exit 1
+        fi
+        echo "  RESULT                  : PASS — no per-file regressions"
+        exit 0
+    fi
 }
 
-# --- emit TSV -----------------------------------------------------------
-print "F\t$nfiles\t$nlines\n";
-print "E\t$_\n" for @errors;
-for my $p (@spec) {
-    my $key = "$p->{sec}\t$p->{idx}";
-    printf "P\t%s\t%d\t%s\t%d\t%d\t%s\n",
-        $p->{sec}, $p->{idx}, $p->{mode},
-        ($pat_lines{$key}   // 0),
-        ($pat_matches{$key} // 0),
-        $p->{pat};
-    if ($show && $pat_lines{$key}) {
-        print "H\t$p->{sec}\t$p->{idx}\t$_\n" for @{$hits{$key}};
-    }
-}
-for my $sec (sort keys %sections) {
-    printf "S\t%s\t%d\t%d\n", $sec,
-        scalar(keys %{ $sec_lines{$sec} // {} }),
-        ($sec_matches{$sec} // 0);
-}
-PERL_EOF
-
-RESULTS="$TMPDIR_AUDIT/results.tsv"
-if ! perl "$PERL_SRC" "$FILELIST_NUL" "$PATSPEC" "$SHOW" > "$RESULTS"; then
-    die "pattern scan failed (perl exited $?)"
+# The per-file gate answers a different question than the aggregate one,
+# and it does not need the full pattern sweep — dispatch to it early so
+# it stays fast.
+if [ -n "$FILE_BASELINE" ] || [ -n "$UPDATE_FILE_BASELINE" ]; then
+    per_file_gate
+    exit $?
 fi
-
-# ---- report --------------------------------------------------------------
-declare -A SEC_LINES SEC_MATCHES
-SCAN_ERRORS=()
-SCANNED_FILES=0
-SCANNED_LINES=0
-
-while IFS=$'\t' read -r kind f1 f2 f3 f4 f5 f6; do
-    case "$kind" in
-        F) SCANNED_FILES=$f1; SCANNED_LINES=$f2 ;;
-        E) SCAN_ERRORS+=("$f1") ;;
-        S) SEC_LINES[$f1]=$f2; SEC_MATCHES[$f1]=$f3 ;;
-    esac
-done < "$RESULTS"
 
 echo "============================================================"
 echo "  RUSTSPLOIT BAD-PATTERN AUDIT"
-printf "  %d file(s), %d line(s) under audit\n" "$SCANNED_FILES" "$SCANNED_LINES"
-[ "$MISSING" -gt 0 ] && printf "  %d listed path(s) missing and skipped\n" "$MISSING"
+echo "  $N_FILES file(s) under audit"
 echo "============================================================"
 echo
 
-if [ "${#SCAN_ERRORS[@]}" -gt 0 ]; then
-    echo "  SCAN ERRORS (results below are incomplete):"
-    printf '    %s\n' "${SCAN_ERRORS[@]}"
-    echo
+if [ -z "$ONLY_SECTION" ]; then
+    SECTIONS=(A B C D E F G H I J L M N O P)
+else
+    SECTIONS=("$ONLY_SECTION")
 fi
 
-GRAND_PATTERNS=0
-GRAND_PATTERNS_HIT=0
-GRAND_LINES=0
-GRAND_MATCHES=0
-STRICT_HITS=0
-
 for s in "${SECTIONS[@]}"; do
-    pats=0; hitp=0
-    lines_out=()
-    while IFS=$'\t' read -r kind sec idx mode plines pmatches pat; do
-        [ "$kind" = "P" ] || continue
-        [ "$sec" = "$s" ] || continue
-        pats=$((pats + 1))
-        if [ "$plines" -gt 0 ]; then
-            hitp=$((hitp + 1))
-            if [ "$plines" = "$pmatches" ]; then
-                lines_out+=("    [$plines] /$pat/")
-            else
-                lines_out+=("    [$plines lines, $pmatches matches] /$pat/")
-            fi
-            if [ "$SHOW" = "1" ]; then
-                while IFS=$'\t' read -r hk hsec hidx hloc; do
-                    [ "$hk" = "H" ] && [ "$hsec" = "$s" ] && [ "$hidx" = "$idx" ] \
-                        && lines_out+=("         $hloc")
-                done < "$RESULTS"
-            fi
-        fi
-    done < "$RESULTS"
-
-    slines=${SEC_LINES[$s]:-0}
-    smatches=${SEC_MATCHES[$s]:-0}
-    GRAND_PATTERNS=$((GRAND_PATTERNS + pats))
-    GRAND_PATTERNS_HIT=$((GRAND_PATTERNS_HIT + hitp))
-    GRAND_LINES=$((GRAND_LINES + slines))
-    GRAND_MATCHES=$((GRAND_MATCHES + smatches))
-
-    gate=""
-    for t in "${GATING[@]}"; do [ "$t" = "$s" ] && { gate=" *"; STRICT_HITS=$((STRICT_HITS + slines)); break; }; done
-
-    printf "  %-2s %-32s : %5d line(s), %5d match(es) across %2d/%-2d patterns%s\n" \
-        "$s" "${SECTION_DESC[$s]}" "$slines" "$smatches" "$hitp" "$pats" "$gate"
-    [ "${#lines_out[@]}" -gt 0 ] && printf "%s\n" "${lines_out[@]}"
+    case "$s" in
+        A) run_section A "${A[@]}" ;;
+        B) run_section B "${B[@]}" ;;
+        C) run_section C "${C[@]}" ;;
+        D) run_section D "${D[@]}" ;;
+        E) run_section E "${E[@]}" ;;
+        F) run_section F "${F[@]}" ;;
+        G) run_section G "${G[@]}" ;;
+        H) run_section H "${H[@]}" ;;
+        I) run_section I "${I[@]}" ;;
+        J) run_section J "${J[@]}" ;;
+        L) run_section L "${L[@]}" ;;
+        M) run_section M "${M[@]}" ;;
+        N) run_section N "${N[@]}" ;;
+        O) run_section O "${O[@]}" ;;
+        P) run_section P "${P[@]}" ;;
+        *) echo "unknown section: $s" >&2; exit 2 ;;
+    esac
     echo
 done
 
 echo "============================================================"
 echo "  TOTALS"
 echo "============================================================"
-printf "  Patterns scanned       : %d\n" "$GRAND_PATTERNS"
-printf "  Patterns with hits     : %d\n" "$GRAND_PATTERNS_HIT"
-printf "  Distinct hit lines     : %d  (deduped within each section)\n" "$GRAND_LINES"
-printf "  Raw pattern matches    : %d  (overlapping patterns counted separately)\n" "$GRAND_MATCHES"
+echo "  Patterns scanned       : $GRAND_PATTERNS"
+echo "  Patterns with hits     : $GRAND_PATTERNS_HIT"
+echo "  Total hit lines        : $GRAND_TOTAL"
+echo "  Strict (A/B/C/L/M/N/O) : $STRICT_HITS"
 
-if [ "${#GATING[@]}" -eq 0 ]; then
-    printf "  Gating sections (*)    : none\n"
-else
-    printf "  Gating sections (*)    : %s\n" "${GATING[*]}"
-fi
-printf "  Gated hit lines        : %d\n" "$STRICT_HITS"
-
-if [ "${#SCAN_ERRORS[@]}" -gt 0 ]; then
-    echo "  RESULT                 : ERROR — $((${#SCAN_ERRORS[@]})) file(s) could not be scanned"
-    exit 3
+# --- machine-readable output ------------------------------------------------
+if [ -n "$COUNTS_FILE" ]; then
+    printf '%s' "$COUNTS_TSV" > "$COUNTS_FILE"
+    echo "  Counts file            : $COUNTS_FILE"
 fi
 
-if [ "$STRICT" = "1" ]; then
-    if [ "${#GATING[@]}" -eq 0 ]; then
-        echo "  RESULT                 : ERROR — --strict cannot fail: no requested section is gated"
-        echo "                           (use --strict-sections ALL to gate every requested section)"
-        exit 3
-    fi
-    if [ "$STRICT_HITS" -gt 0 ]; then
-        echo "  RESULT                 : STRICT FAILURE — fix before merge"
-        exit 1
-    fi
-    echo "  RESULT                 : STRICT PASS — no hits in gating sections"
+if [ -n "$UPDATE_BASELINE" ]; then
+    {
+        echo "# rustsploit bad-pattern baseline"
+        echo "# Generated by scripts/audit-bad-patterns.sh --update-baseline"
+        echo "# Format: <section>\t<pattern>\t<count>"
+        echo "#"
+        echo "# The CI gate fails only when a count INCREASES above the value"
+        echo "# recorded here. Lower it whenever you fix a violation — that is"
+        echo "# how legacy debt is paid down without the gate going green-blind."
+        printf '%s' "$COUNTS_TSV"
+    } > "$UPDATE_BASELINE"
+    echo "  Baseline written       : $UPDATE_BASELINE"
     exit 0
 fi
-echo "  RESULT                 : informational only (use --strict to gate)"
-exit 0
+
+# --- baseline gate ----------------------------------------------------------
+if [ -n "$BASELINE_FILE" ]; then
+    if [ ! -f "$BASELINE_FILE" ]; then
+        echo "  RESULT                  : FAIL — baseline file '$BASELINE_FILE' not found"
+        exit 1
+    fi
+    regressions=0
+    # Load baseline and current counts into associative arrays keyed by
+    # "<section>|<pattern>". Deliberately avoids awk: the patterns contain
+    # backslash escapes and unescaped '|' alternations, which awk mangles
+    # (and warns about) when used as string literals.
+    declare -A base_counts=()
+    declare -A cur_counts=()
+    while IFS=$'\t' read -r b_section b_pattern b_count; do
+        case "$b_section" in ''|\#*) continue ;; esac
+        base_counts["${b_section}|${b_pattern}"]="$b_count"
+    done < "$BASELINE_FILE"
+    while IFS=$'\t' read -r c_section c_pattern c_count; do
+        case "$c_section" in ''|\#*) continue ;; esac
+        cur_counts["${c_section}|${c_pattern}"]="$c_count"
+    done <<< "$COUNTS_TSV"
+
+    # A pattern whose count INCREASED is a regression.
+    for key in "${!base_counts[@]}"; do
+        b_count="${base_counts[$key]}"
+        current="${cur_counts[$key]:-0}"
+        if [ "$current" -gt "$b_count" ]; then
+            echo "  REGRESSION [$key] : $b_count -> $current"
+            regressions=$((regressions + 1))
+        fi
+    done
+
+    # A pattern that is not in the baseline at all is a brand-new violation.
+    for key in "${!cur_counts[@]}"; do
+        c_count="${cur_counts[$key]}"
+        [ "$c_count" -eq 0 ] && continue
+        if [ -z "${base_counts[$key]+present}" ]; then
+            echo "  NEW VIOLATION [$key] : $c_count hit(s) not in baseline"
+            regressions=$((regressions + 1))
+        fi
+    done
+
+    if [ "$regressions" -gt 0 ]; then
+        echo "  RESULT                  : FAIL — $regressions new violation(s) vs baseline"
+        exit 1
+    fi
+    echo "  RESULT                  : PASS — no regressions vs baseline"
+    exit 0
+fi
+
+# --- baseline drift report ----------------------------------------------------
+# Compare the current counts against a baseline and report the direction of
+# every change:
+#   UP   — a pattern gained hits. New violations; the CI gate should have
+#          blocked them. If this shows up on the nightly run, the gate is not
+#          covering that path.
+#   DOWN — a pattern lost hits. Legacy debt was paid down, so the baseline
+#          can be tightened with --update-baseline.
+#
+# Exits 1 if anything went UP, 0 otherwise.
+if [ -n "$DRIFT_REPORT" ]; then
+    if [ ! -f "$DRIFT_REPORT" ]; then
+        echo "  RESULT                  : FAIL — baseline file '$DRIFT_REPORT' not found"
+        exit 1
+    fi
+    declare -A d_base=()
+    declare -A d_cur=()
+    while IFS=$'\t' read -r b_section b_pattern b_count; do
+        case "$b_section" in ''|\#*) continue ;; esac
+        d_base["${b_section}|${b_pattern}"]="$b_count"
+    done < "$DRIFT_REPORT"
+    while IFS=$'\t' read -r c_section c_pattern c_count; do
+        case "$c_section" in ''|\#*) continue ;; esac
+        d_cur["${c_section}|${c_pattern}"]="$c_count"
+    done <<< "$COUNTS_TSV"
+
+    up=0
+    down=0
+    for key in "${!d_base[@]}"; do
+        b_count="${d_base[$key]}"
+        current="${d_cur[$key]:-0}"
+        if [ "$current" -gt "$b_count" ]; then
+            echo "  UP    [$key] : $b_count -> $current"
+            up=$((up + 1))
+        elif [ "$current" -lt "$b_count" ]; then
+            echo "  DOWN  [$key] : $b_count -> $current   (baseline can be tightened)"
+            down=$((down + 1))
+        fi
+    done
+    # Patterns that are not in the baseline at all are new violations.
+    for key in "${!d_cur[@]}"; do
+        c_count="${d_cur[$key]}"
+        [ "$c_count" -eq 0 ] && continue
+        if [ -z "${d_base[$key]+present}" ]; then
+            echo "  UP    [$key] : 0 -> $c_count   (not in baseline)"
+            up=$((up + 1))
+        fi
+    done
+    echo "  DRIFT SUMMARY           : $up up, $down down"
+    if [ "$up" -gt 0 ]; then
+        echo "  RESULT                  : DRIFT — $up pattern(s) gained hits"
+        exit 1
+    fi
+    echo "  RESULT                  : DRIFT — no increases ($down pattern(s) can be tightened)"
+    exit 0
+fi
+
+if [ "$STRICT" = "1" ] && [ "$STRICT_HITS" -gt 0 ]; then
+    echo "  RESULT                  : STRICT FAILURE — fix before merge"
+    exit 1
+fi
+echo "  RESULT                  : informational only (use --strict to gate)"

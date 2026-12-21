@@ -59,6 +59,7 @@ pub mod grounding;
 pub mod hash;
 pub mod identity;
 pub mod ids;
+pub mod interop;
 pub mod importance;
 pub mod index;
 pub mod indexer;
