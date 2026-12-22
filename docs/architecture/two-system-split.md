@@ -45,7 +45,8 @@ Nina's trained prefix width and preserves the current question. The native
 generator refines latent concept vectors and scores positions using its
 geometric metric before committing codes. That computational state ends with
 the request.
-[Omni context contract](https://github.com/s-b-repo/omni)
+[Omni context contract](https://github.com/s-b-repo/omni/blob/main/docs/CONTRACT.md#the-native-nina-route)
+· [Unifur worker guide](https://github.com/s-b-repo/unifur/blob/main/docs/Training-Guide.md#native-nina-workers)
 
 For a store with a semantic index, `context-read` searches a frozen snapshot
 of source sentences and live state. It checks factual candidates for a

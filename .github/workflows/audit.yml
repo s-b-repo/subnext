@@ -15,6 +15,6 @@ jobs:
   section-p:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Section-P gate + firing self-test
         run: scripts/audit-selftest.sh

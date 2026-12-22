@@ -97,6 +97,8 @@ query ──► classify ──► seed ──► expand edges ──► level-a
 | [context integrity](docs/architecture/context-integrity.md) | `src/trust.rs`, `src/scrub.rs` | the admission gateway; bit-rot repair from verified replicas |
 | [failure modes](docs/architecture/failure-modes.md) | across the crate | detection / containment / recovery per mode |
 | [alternatives](docs/alternatives.md) | `src/baselines.rs` | the assemblies DCR is measured against |
+| [grounding evaluation](docs/grounding-evaluation.md) | `src/grounding.rs`, `src/paired.rs` | opt-in: graded evidence outcomes under a frozen floor; paired uncertainty |
+| [data protection](docs/architecture/data-protection.md) | `src/privacy.rs`, `src/ledger.rs`, `src/authorization.rs` | opt-in redaction, source ledger, verified removal; `serve` session policy |
 
 Supporting modules with no spec page of their own: `src/text.rs` (tokenisation
 and the scanners that replace a regex engine), `src/embed.rs` (hashing
@@ -334,6 +336,12 @@ dcr plan "why did we roll back?" --explain    show the window and the arithmetic
 dcr explain <node_id>                    audit path down to raw spans
 dcr stats                                telemetry report
 dcr demo | dcr bench [--scaling]         worked example / measurements
+dcr context-read --store S --budget N    compact JSON evidence for the question on stdin
+dcr semantic-index --semantic-model DIR  build the optional learned retrieval index
+dcr serve --session-policy FILE          loopback sessions for policy-holding clients
+dcr help-extended                        opt-in commands: bench --grounding,
+                                         bench --baselines --paired, privacy-audit,
+                                         ingest --redact, ledger, forget
 ```
 
 State persists to `--store` (default `.dcr.json`) as raw spans + graph; the

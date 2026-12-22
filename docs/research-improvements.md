@@ -76,13 +76,19 @@ number is not claimed as an improvement.
   are unconsumed until such a path exists.
 
 ### Authorization & capability gating
-- External PDP/PEP split, scoped attenuable tokens, context-aware
-  authorization, fail-closed default-deny, full audit logging
-  (`src/authorization.rs`) — **wired, inert.** dcr has no tool-execution seam
-  to enforce on: the tool loop, registry and policy gate are omni's (plan.md
-  Phase 6), and dcr's own admission control is `src/trust.rs`, which admits
-  nothing unsourced on the ingest path. `ContextAwareAuthorization.evaluate`
-  currently ignores its inputs — a placeholder, not context-aware anything.
+- Operator session policy, workspace-scoped credentials, PDP/PEP split,
+  default-deny and a per-connection decision record (`src/authorization.rs`)
+  — **wired for `dcr serve`.** `SessionPolicy` reads an operator-owned file of
+  credential digests; `serve` authenticates each connection, and the
+  enforcement point checks every `ASK` and `INGEST` against the credential's
+  workspace, access and expiry
+  ([session access](architecture/data-protection.md#session-access-for-dcr-serve)).
+  dcr still has no tool-execution seam: the tool loop, registry and policy
+  gate are omni's (plan.md Phase 6), and dcr's own admission control is
+  `src/trust.rs`, which admits nothing unsourced on the ingest path.
+  `ContextAwareAuthorization` and `FailClosedAuthorizer` are aliases of
+  `PolicyEnforcementPoint`; the earlier placeholder `evaluate`, which ignored
+  its inputs, is gone.
 
 ## Training-efficiency references (Unifur)
 
